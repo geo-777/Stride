@@ -284,3 +284,52 @@ func TestFriendRequestsExposeSentDirection(t *testing.T) {
 		t.Fatalf("accepted request still pending: %#v %#v", after.PendingSent, after.PendingReceived)
 	}
 }
+
+func TestBattleMetadataPendingDeclineAndDemoIsolation(t *testing.T) {
+	store := &stateHarness{}
+	secret := []byte("test-signing-secret-at-least-32-bytes-long")
+	server := NewServer(secret)
+	server.SetStore(store)
+	if err := server.SeedDemo(t.Context(), DemoConfig{Username: "hidden_demo", Password: "good-password-123", Starter: "fox"}); err != nil {
+		t.Fatal(err)
+	}
+	h := server.Handler()
+
+	one, two := register(t, h, "metaone"), register(t, h, "metatwo")
+	starter(t, h, one)
+	if rr := call(t, h, http.MethodPost, "/characters/select", two, map[string]string{"type": "bear"}); rr.Code != 201 {
+		t.Fatal(rr.Body.String())
+	}
+	linkFriends(t, h, one, two)
+	u1 := decode[User](t, call(t, h, http.MethodGet, "/users/me", one, nil))
+	u2 := decode[User](t, call(t, h, http.MethodGet, "/users/me", two, nil))
+
+	created := decode[Battle](t, call(t, h, http.MethodPost, "/battles", one, map[string]string{"opponent_id": u2.ID}))
+	if created.PlayerUsernames[u1.ID] != "metaone" || created.PlayerUsernames[u2.ID] != "metatwo" {
+		t.Fatalf("missing player usernames: %+v", created.PlayerUsernames)
+	}
+	declined := decode[Battle](t, call(t, h, http.MethodPost, "/battles/"+created.ID+"/surrender", two, map[string]any{}))
+	if declined.Status != "cancelled" || declined.EndReason != "declined" {
+		t.Fatalf("invitee decline = %+v", declined)
+	}
+
+	second := decode[Battle](t, call(t, h, http.MethodPost, "/battles", one, map[string]string{"opponent_id": u2.ID}))
+	accepted := decode[Battle](t, call(t, h, http.MethodPost, "/battles/"+second.ID+"/accept", two, map[string]any{}))
+	if accepted.Snapshots[u1.ID].CharacterType != "wolf" || accepted.Snapshots[u2.ID].CharacterType != "bear" {
+		t.Fatalf("snapshot character types missing: %+v", accepted.Snapshots)
+	}
+
+	restarted := NewServer(secret)
+	restarted.SetStore(store)
+	rh := restarted.Handler()
+	search := decode[map[string][]map[string]any](t, call(t, rh, http.MethodGet, "/users/search?q=hidden_demo", one, nil))
+	if len(search["users"]) != 0 {
+		t.Fatalf("disabled demo account leaked in search: %+v", search)
+	}
+	board := decode[map[string]any](t, call(t, rh, http.MethodGet, "/leaderboards?scope=all", one, nil))
+	for _, row := range board["entries"].([]any) {
+		if row.(map[string]any)["username"] == "hidden_demo" {
+			t.Fatalf("disabled demo account leaked in leaderboard: %+v", board)
+		}
+	}
+}

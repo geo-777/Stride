@@ -1,7 +1,11 @@
 package com.stride.rpg.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import java.io.File
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -14,7 +18,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,7 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun TrailMap(
     route: List<ActivitySample>,
     spawns: List<NearbySpawn>,
-    players: List<NearbyPlayer>,
+    players: List<NearbyPlayer> = emptyList(),
     currentLatitude: Double?,
     currentLongitude: Double?,
     styleUrl: String,
@@ -77,17 +80,16 @@ internal fun TrailMap(
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val controller = remember(context, lifecycle, styleUrl) { TrailMapController(context, lifecycle, styleUrl, onSpawnSelected) }
-    SideEffect {
-        controller.update(route, spawns, players, currentLatitude, currentLongitude, routeKey, live, onSpawnSelected)
-        controller.render()
-    }
 
     val mapStatus = if (controller.ready) "Trail map ready" else "Loading trail map"
     Box(modifier.clip(RoundedCornerShape(22.dp)).semantics { stateDescription = mapStatus }) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { controller.createView() },
-            update = { controller.render() },
+            update = {
+                controller.update(route, spawns, players, currentLatitude, currentLongitude, routeKey, live, onSpawnSelected)
+                controller.render()
+            },
         )
         Button(
             onClick = controller::recenter,
@@ -116,16 +118,17 @@ internal fun TrailMap(
 }
 
 private class TrailMapController(
-    context: Context,
+    private val viewContext: Context,
     private val lifecycle: Lifecycle,
     private val styleUrl: String,
     onSpawnSelected: (String) -> Unit,
 ) {
-    private val appContext = context.applicationContext
+    private val appContext = viewContext.applicationContext
     var ready by mutableStateOf(false)
         private set
     private var locationSource: GeoJsonSource? = null
     private val collectibleIcons = mutableMapOf<CollectibleMarker, Icon>()
+    private var playerIcon: Icon? = null
     private val destroyed = AtomicBoolean(false)
     private var mapView: MapView? = null
     private var map: MapLibreMap? = null
@@ -157,8 +160,12 @@ private class TrailMapController(
 
     fun createView(): MapView {
         StrideMapNetwork.configure(appContext)
-        val options = MapLibreMapOptions.createFromAttributes(appContext).apply { prefetchZoomDelta = 0 }
-        return MapView(appContext, options).also { view ->
+        // TextureView avoids SurfaceView blank/clipping failures inside LazyColumn across devices.
+        val options = MapLibreMapOptions.createFromAttributes(viewContext).apply {
+            textureMode(true)
+            prefetchZoomDelta = 0
+        }
+        return MapView(viewContext, options).also { view ->
             destroyed.set(false)
             mapView = view
             camera.recenter()
@@ -263,21 +270,31 @@ private class TrailMapController(
             })
             renderedSpawns = spawnAnnotations
         }
-        val playerAnnotations = players.sortedBy { it.id }
+        val playerAnnotations = players.filter { MapPoint(it.latitude, it.longitude).isValid }.sortedBy { it.id }
         if (renderedPlayers != playerAnnotations) {
             currentMap.removeAnnotations(playerMarkers)
+            val icon = playerIcon ?: IconFactory.getInstance(appContext)
+                .fromBitmap(playerPinBitmap(appContext.resources.displayMetrics.density))
+                .also { playerIcon = it }
             playerMarkers = currentMap.addMarkers(playerAnnotations.groupBy { MapPoint(it.latitude, it.longitude) }.map { (point, group) ->
                 val title = if (group.size == 1) "${group[0].username} · Level ${group[0].level}" else "${group.size} nearby players"
-                MarkerOptions().position(LatLng(point.latitude, point.longitude)).title(title)
+                MarkerOptions().position(LatLng(point.latitude, point.longitude)).icon(icon).title(title)
             })
             renderedPlayers = playerAnnotations
         }
         val target = if (live) point else routeCoordinates.lastOrNull()?.let { MapPoint(it.latitude, it.longitude) }
         val view = mapView ?: return
         if (view.width > 0 && view.height > 0 && target != null && camera.shouldCenter(target, live)) {
-            if (!live && routeCoordinates.distinct().size >= 2) {
-                val padding = (32 * appContext.resources.displayMetrics.density).toInt()
-                currentMap.moveCamera(CameraUpdateFactory.newLatLngBounds(LatLngBounds.Builder().includes(routeCoordinates).build(), padding))
+            val distinct = routeCoordinates.distinct()
+            if (!live && distinct.size >= 2) {
+                val padding = (32 * appContext.resources.displayMetrics.density).toInt().coerceAtMost(minOf(view.width, view.height) / 4)
+                val bounds = runCatching { LatLngBounds.Builder().includes(distinct).build() }.getOrNull()
+                if (bounds != null) {
+                    currentMap.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, padding))
+                } else {
+                    currentMap.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(target.latitude, target.longitude)).zoom(17.0).build()
+                }
             } else {
                 currentMap.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(target.latitude, target.longitude)).zoom(17.0).build()
@@ -318,6 +335,20 @@ private class TrailMapController(
         ready = false
         locationSource = null
         collectibleIcons.clear()
+        playerIcon = null
+    }
+
+    private fun playerPinBitmap(density: Float): Bitmap {
+        val size = (28 * density).roundToInt().coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val center = size / 2f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = 0xFFFFFFFF.toInt()
+        canvas.drawCircle(center, center, center * 0.85f, paint)
+        paint.color = 0xFF3B8F08.toInt()
+        canvas.drawCircle(center, center, center * 0.65f, paint)
+        return bitmap
     }
 }
 

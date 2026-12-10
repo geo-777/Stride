@@ -27,6 +27,7 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.Priority
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import com.stride.rpg.BuildConfig
 import com.stride.rpg.MainActivity
 import com.stride.rpg.R
@@ -186,10 +187,7 @@ class ActivityTrackingService : Service() {
         }
         locationListener = listener
         try {
-            val provider = if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-                LocationManager.GPS_PROVIDER
-            } else LocationManager.NETWORK_PROVIDER
-            if (!locationManager.isProviderEnabled(provider)) {
+            if (!LocationManagerCompat.isLocationEnabled(locationManager)) {
                 serviceScope.launch(Dispatchers.IO) {
                     store.setError(id, "Location is turned off. Enable it to record this activity.")
                     store.setStatus(id, "pausing")
@@ -197,6 +195,12 @@ class ActivityTrackingService : Service() {
                 stopMotionSensors()
                 locationListener = null
                 return
+            }
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val provider = when {
+                hasFine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+                locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+                else -> LocationManager.PASSIVE_PROVIDER
             }
             if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) == ConnectionResult.SUCCESS) {
                 val callback = object : LocationCallback() {
@@ -209,7 +213,6 @@ class ActivityTrackingService : Service() {
                 val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
                     .setMinUpdateIntervalMillis(1_000L)
                     .setMaxUpdateAgeMillis(0L)
-                    .setWaitForAccurateLocation(true)
                     .build()
                 LocationServices.getFusedLocationProviderClient(this)
                     .requestLocationUpdates(request, callback, Looper.getMainLooper())

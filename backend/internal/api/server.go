@@ -108,10 +108,11 @@ type itemDefinition struct {
 	MinLevel int
 }
 type CombatSnapshot struct {
-	MaxHP   int      `json:"max_hp"`
-	Attack  int      `json:"attack"`
-	Defense int      `json:"defense"`
-	Loadout []string `json:"loadout"`
+	MaxHP         int      `json:"max_hp"`
+	Attack        int      `json:"attack"`
+	Defense       int      `json:"defense"`
+	Loadout       []string `json:"loadout"`
+	CharacterType string   `json:"character_type,omitempty"`
 }
 type BattleActionLog struct {
 	Turn          int    `json:"turn"`
@@ -121,20 +122,21 @@ type BattleActionLog struct {
 	CounterDamage int    `json:"counter_damage,omitempty"`
 }
 type Battle struct {
-	ID           string                    `json:"id"`
-	CreatedAt    time.Time                 `json:"created_at"`
-	PlayerOne    string                    `json:"player_one_id"`
-	PlayerTwo    string                    `json:"player_two_id"`
-	Status       string                    `json:"status"`
-	Turn         int                       `json:"turn"`
-	HP           map[string]int            `json:"hp"`
-	Energy       map[string]int            `json:"energy"`
-	Snapshots    map[string]CombatSnapshot `json:"snapshots"`
-	TurnDeadline time.Time                 `json:"turn_deadline"`
-	EndReason    string                    `json:"end_reason,omitempty"`
-	Winner       string                    `json:"winner_id,omitempty"`
-	Actions      []BattleActionLog         `json:"actions,omitempty"`
-	Defending    string                    `json:"-"`
+	ID              string                    `json:"id"`
+	CreatedAt       time.Time                 `json:"created_at"`
+	PlayerOne       string                    `json:"player_one_id"`
+	PlayerTwo       string                    `json:"player_two_id"`
+	PlayerUsernames map[string]string         `json:"player_usernames,omitempty"`
+	Status          string                    `json:"status"`
+	Turn            int                       `json:"turn"`
+	HP              map[string]int            `json:"hp"`
+	Energy          map[string]int            `json:"energy"`
+	Snapshots       map[string]CombatSnapshot `json:"snapshots"`
+	TurnDeadline    time.Time                 `json:"turn_deadline"`
+	EndReason       string                    `json:"end_reason,omitempty"`
+	Winner          string                    `json:"winner_id,omitempty"`
+	Actions         []BattleActionLog         `json:"actions,omitempty"`
+	Defending       string                    `json:"-"`
 }
 
 type Server struct {
@@ -490,7 +492,7 @@ func (s *Server) publicProfile(c *gin.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	user := s.users[c.Param("id")]
-	if user == nil {
+	if !s.accountEnabledLocked(user) {
 		writeError(c, 404, "user not found")
 		return
 	}
@@ -1098,7 +1100,7 @@ func (s *Server) searchUsers(c *gin.Context) {
 	defer s.mu.Unlock()
 	result := []gin.H{}
 	for id, user := range s.users {
-		if id != uid(c) && strings.Contains(strings.ToLower(user.Username), query) {
+		if id != uid(c) && s.accountEnabledLocked(user) && strings.Contains(strings.ToLower(user.Username), query) {
 			result = append(result, gin.H{"id": user.ID, "username": user.Username, "level": user.Level})
 		}
 	}
@@ -1119,13 +1121,16 @@ func (s *Server) friendRequest(c *gin.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	requester := uid(c)
-	if requester == in.ReceiverID || s.users[in.ReceiverID] == nil {
+	if requester == in.ReceiverID || !s.accountEnabledLocked(s.users[in.ReceiverID]) {
 		writeError(c, 404, "user not found")
 		return
 	}
 	if s.friends[requester][in.ReceiverID] || s.friendRequests[in.ReceiverID][requester] || s.friendRequests[requester][in.ReceiverID] {
 		writeError(c, 409, "friend request already exists")
 		return
+	}
+	if s.friendRequests[in.ReceiverID] == nil {
+		s.friendRequests[in.ReceiverID] = map[string]bool{}
 	}
 	s.friendRequests[in.ReceiverID][requester] = true
 	c.JSON(201, gin.H{"status": "pending", "receiver_id": in.ReceiverID})
@@ -1139,6 +1144,12 @@ func (s *Server) acceptFriend(c *gin.Context) {
 		return
 	}
 	delete(s.friendRequests[receiver], requester)
+	if s.friends[receiver] == nil {
+		s.friends[receiver] = map[string]bool{}
+	}
+	if s.friends[requester] == nil {
+		s.friends[requester] = map[string]bool{}
+	}
 	s.friends[receiver][requester] = true
 	s.friends[requester][receiver] = true
 	c.JSON(200, gin.H{"status": "accepted", "friend_id": requester})
@@ -1208,7 +1219,7 @@ func (s *Server) leaderboard(c *gin.Context) {
 	user := uid(c)
 	rows := []gin.H{}
 	for id, record := range s.users {
-		if scope == "friends" && id != user && !s.friends[user][id] {
+		if !s.accountEnabledLocked(record) || (scope == "friends" && id != user && !s.friends[user][id]) {
 			continue
 		}
 		score := record.XP
@@ -1534,7 +1545,7 @@ func (s *Server) createBattle(c *gin.Context) {
 	defer s.mu.Unlock()
 	user := uid(c)
 	opponent := s.users[in.OpponentID]
-	if opponent == nil || opponent.ID == user {
+	if !s.accountEnabledLocked(opponent) || opponent.ID == user {
 		writeError(c, 404, "opponent not found")
 		return
 	}
@@ -1546,7 +1557,11 @@ func (s *Server) createBattle(c *gin.Context) {
 		writeError(c, 409, "both players must select a starter")
 		return
 	}
-	b := &Battle{ID: id("battle"), CreatedAt: time.Now(), PlayerOne: user, PlayerTwo: opponent.ID, Status: "pending", HP: map[string]int{}, Energy: map[string]int{}, Snapshots: map[string]CombatSnapshot{}}
+	b := &Battle{
+		ID: id("battle"), CreatedAt: time.Now(), PlayerOne: user, PlayerTwo: opponent.ID,
+		PlayerUsernames: s.battleUsernamesLocked(user, opponent.ID),
+		Status:          "pending", HP: map[string]int{}, Energy: map[string]int{}, Snapshots: map[string]CombatSnapshot{},
+	}
 	s.battles[b.ID] = b
 	c.JSON(201, b)
 }
@@ -1570,9 +1585,20 @@ func (s *Server) acceptBattle(c *gin.Context) {
 	b.TurnDeadline = time.Now().Add(20 * time.Second)
 	c.JSON(200, b)
 }
+func (s *Server) battleUsernamesLocked(playerOne, playerTwo string) map[string]string {
+	names := map[string]string{}
+	if u := s.users[playerOne]; u != nil {
+		names[playerOne] = u.Username
+	}
+	if u := s.users[playerTwo]; u != nil {
+		names[playerTwo] = u.Username
+	}
+	return names
+}
+
 func (s *Server) combatSnapshot(user string) CombatSnapshot {
 	kind := s.characters[user]
-	stats := CombatSnapshot{MaxHP: 100, Attack: 15, Loadout: []string{}}
+	stats := CombatSnapshot{MaxHP: 100, Attack: 15, Loadout: []string{}, CharacterType: kind}
 	switch kind {
 	case "wolf":
 		stats.MaxHP = 90
@@ -1692,7 +1718,6 @@ func (s *Server) battleAction(c *gin.Context) {
 		damage = b.Snapshots[user].Attack + 15
 		cost = 2
 	case "guard":
-		b.Defending = user
 	default:
 		writeError(c, 400, "action must be strike, heavy or guard")
 		return
@@ -1700,6 +1725,9 @@ func (s *Server) battleAction(c *gin.Context) {
 	if b.Energy[user] < cost {
 		writeError(c, 409, "not enough energy")
 		return
+	}
+	if in.Action == "guard" {
+		b.Defending = user
 	}
 	target := b.PlayerOne
 	if user == b.PlayerOne {
@@ -1755,12 +1783,11 @@ func (s *Server) surrenderBattle(c *gin.Context) {
 		return
 	}
 	if b.Status == "pending" {
-		if b.PlayerOne != user {
-			writeError(c, 409, "only the challenger can cancel a pending battle")
-			return
-		}
 		b.Status = "cancelled"
 		b.EndReason = "cancelled"
+		if b.PlayerTwo == user {
+			b.EndReason = "declined"
+		}
 		c.JSON(200, b)
 		return
 	}

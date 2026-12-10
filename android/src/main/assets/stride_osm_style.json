@@ -11,6 +11,13 @@
   },
   "layers": [
     {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#eef0e8"
+      }
+    },
+    {
       "id": "openstreetmap-raster",
       "type": "raster",
       "source": "openstreetmap",

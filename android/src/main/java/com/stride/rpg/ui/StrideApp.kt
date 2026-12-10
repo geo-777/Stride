@@ -99,6 +99,7 @@ import com.stride.rpg.StrideViewModel
 import com.stride.rpg.model.InventoryEntry
 import com.stride.rpg.model.NearbySpawn
 import com.stride.rpg.model.itemDisplayName
+import com.stride.rpg.model.starterDisplayName
 import com.stride.rpg.model.xpProgress
 import kotlinx.coroutines.delay
 import java.time.Instant
@@ -136,6 +137,28 @@ fun StrideApp(viewModel: StrideViewModel) {
     if (!state.hasChosenStarter) {
         StarterPicker(state.starterTypes, state.starterTypesError ?: state.errorMessage, state.starterTypesLoading, { viewModel.refreshStarterTypes() }, { type -> viewModel.chooseStarter(type) }, viewModel::signOut)
         return
+    }
+
+    if (state.publicProfileUserId != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPublicProfile,
+            title = { Text(state.selectedPublicProfile?.username ?: "Trailblazer profile") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (state.publicProfileLoading) CircularProgressIndicator(color = LeafDeep)
+                    state.publicProfileError?.let { error ->
+                        Text(error, color = Color(0xFFB3261E))
+                        TextButton(onClick = { state.publicProfileUserId?.let(viewModel::showPublicProfile) }) { Text("RETRY") }
+                    }
+                    state.selectedPublicProfile?.let { profile ->
+                        Text("Level ${profile.level} · ${profile.xp} XP", color = Ink, fontWeight = FontWeight.Bold)
+                        Text(if (profile.characterType == "unselected") "Choosing a companion" else "${starterDisplayName(profile.characterType)} (${profile.characterType}) · level ${profile.characterLevel}", color = Muted)
+                        Text("Routes and live location are private.", color = Muted, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = viewModel::dismissPublicProfile) { Text("CLOSE") } },
+        )
     }
 
     Scaffold(
@@ -399,7 +422,9 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         }
     }
+    var askedNotifications by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        askedNotifications = true
         val locationGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true || results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (locationGranted) {
             viewModel.continueAfterPermission()
@@ -474,7 +499,7 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
                     Spacer(Modifier.height(14.dp))
                     val requestLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
                         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                    val requestNotification = Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    val requestNotification = !askedNotifications && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     Button(
                         onClick = {
                             when {
@@ -736,7 +761,7 @@ private fun NearbyPlayersPanel(state: StrideUiState, viewModel: StrideViewModel)
                 Switch(
                     checked = user?.shareNearby == true,
                     onCheckedChange = viewModel::setNearbyVisibility,
-                    enabled = user != null,
+                    enabled = user != null && !state.nearbyVisibilityBusy,
                     modifier = Modifier.semantics { contentDescription = "Share approximate position with nearby players" },
                 )
             }
@@ -755,7 +780,7 @@ private fun NearbyPlayersPanel(state: StrideUiState, viewModel: StrideViewModel)
                     Box(Modifier.size(36.dp).clip(CircleShape).background(Sky.copy(alpha = .16f)), contentAlignment = Alignment.Center) {
                         Text(person.username.take(1).uppercase(), color = LeafDeep, fontWeight = FontWeight.Black)
                     }
-                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                    Column(Modifier.weight(1f).clickable { viewModel.showPublicProfile(person.id) }.padding(horizontal = 10.dp)) {
                         Text(person.username, color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         Text("Level ${person.level} · about ${person.distanceM} m away", color = Muted, fontSize = 10.sp)
                     }
@@ -898,12 +923,15 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
     val userId = state.user?.id
     val deadlineMs = battle?.turnDeadline?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
     var clockMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(deadlineMs) {
+    LaunchedEffect(battle?.id, battle?.status, deadlineMs) {
         while (deadlineMs != null && deadlineMs > System.currentTimeMillis()) {
             clockMs = System.currentTimeMillis()
             delay(1_000)
         }
         clockMs = System.currentTimeMillis()
+        if (battle?.status == "active" && deadlineMs != null) {
+            viewModel.refreshCurrentBattle()
+        }
     }
     if (state.confirmSurrender) AlertDialog(
         onDismissRequest = viewModel::cancelSurrender,
@@ -933,10 +961,23 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
                     if (state.battleInboxLoading && state.battleInbox.isEmpty()) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(20.dp))
                     if (!state.battleInboxLoading && state.battleInbox.isEmpty() && state.battleInboxError == null) Text("Your friend challenges will land here.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
                     state.battleInbox.forEach { inboxBattle ->
+                        val opponentId = if (inboxBattle.playerOneId == userId) inboxBattle.playerTwoId else inboxBattle.playerOneId
+                        val opponentName = inboxBattle.playerUsernames[opponentId]
+                            ?: state.friends.friends.firstOrNull { it.id == opponentId }?.username
+                            ?: "Friend"
+                        val title = when {
+                            inboxBattle.status == "pending" && inboxBattle.playerTwoId == userId -> "Invite from $opponentName"
+                            inboxBattle.status == "pending" -> "Waiting for $opponentName"
+                            inboxBattle.status == "active" && ((inboxBattle.turn % 2 == 0 && inboxBattle.playerOneId == userId) || (inboxBattle.turn % 2 == 1 && inboxBattle.playerTwoId == userId)) -> "Your turn vs $opponentName"
+                            inboxBattle.status == "active" -> "Waiting on $opponentName"
+                            inboxBattle.status == "cancelled" -> "Cancelled vs $opponentName"
+                            inboxBattle.winnerId == userId -> "Won vs $opponentName"
+                            else -> "Duel complete vs $opponentName"
+                        }
                         Row(Modifier.fillMaxWidth().clickable { viewModel.loadBattle(inboxBattle.id) }.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(when (inboxBattle.status) { "pending" -> "Waiting for a pal"; "active" -> "Duel in progress"; else -> "Duel complete" }, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                Text("${inboxBattle.id.take(10)} · ${inboxBattle.status.uppercase()}", color = Muted, fontSize = 10.sp)
+                                Text(title, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text("${inboxBattle.id.take(12)} · ${inboxBattle.status.uppercase()}", color = Muted, fontSize = 10.sp)
                             }
                             Text("OPEN", color = LeafDeep, fontSize = 9.sp, fontWeight = FontWeight.Black)
                         }
@@ -970,7 +1011,15 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
                     Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(battle.status.uppercase(), color = Lavender, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         Spacer(Modifier.height(5.dp))
-                        Text(if (battle.status == "pending") "Challenge sent" else if (battle.status == "active") "Turn ${battle.turn + 1}" else if (battle.winnerId == userId) "You win!" else "Duel complete", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                        val heading = when {
+                            battle.status == "pending" && battle.playerTwoId == userId -> "Challenge received"
+                            battle.status == "pending" -> "Challenge sent"
+                            battle.status == "active" -> "Turn ${battle.turn + 1}"
+                            battle.status == "cancelled" -> if (battle.endReason == "declined") "Challenge declined" else "Challenge cancelled"
+                            battle.winnerId == userId -> if (battle.endReason.isNullOrBlank()) "You win!" else "You win · ${battle.endReason}"
+                            else -> if (battle.endReason.isNullOrBlank()) "Duel complete" else "Duel complete · ${battle.endReason}"
+                        }
+                        Text(heading, color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Black)
                         val remaining = deadlineMs?.let { ((it - clockMs) / 1000).coerceAtLeast(0) }
                         if (battle.status == "active" && remaining != null) {
                             val myTurn = (battle.turn % 2 == 0 && battle.playerOneId == userId) || (battle.turn % 2 == 1 && battle.playerTwoId == userId)
@@ -984,14 +1033,21 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
                                 val opponentId = if (battle.playerOneId == currentUserId) battle.playerTwoId else battle.playerOneId
                                 BattlePlayerCard("You", battle.hp[currentUserId].orZero(), battle.energy[currentUserId].orZero(), battle.snapshots[currentUserId]?.maxHp ?: 100, state.selectedStarter, Modifier.weight(1f))
                                 Text("VS", color = Lavender, fontWeight = FontWeight.Black, modifier = Modifier.padding(horizontal = 8.dp))
-                                val opponent = state.friends.friends.firstOrNull { it.id == opponentId }?.username ?: "Friend"
-                                BattlePlayerCard(opponent, battle.hp[opponentId].orZero(), battle.energy[opponentId].orZero(), battle.snapshots[opponentId]?.maxHp ?: 100, "Trail pal", Modifier.weight(1f))
+                                val opponent = battle.playerUsernames[opponentId]
+                                    ?: state.friends.friends.firstOrNull { it.id == opponentId }?.username
+                                    ?: "Friend"
+                                val opponentBuddy = starterDisplayName(battle.snapshots[opponentId]?.characterType)
+                                BattlePlayerCard(opponent, battle.hp[opponentId].orZero(), battle.energy[opponentId].orZero(), battle.snapshots[opponentId]?.maxHp ?: 100, opponentBuddy, Modifier.weight(1f))
                             }
                         }
                         if (battle.status == "pending" && battle.playerTwoId == userId) {
-                            Button(onClick = { viewModel.acceptBattle() }, enabled = !state.battleBusy, modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp), colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("ACCEPT FRIENDLY DUEL", fontWeight = FontWeight.Black) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                                Button(onClick = { viewModel.acceptBattle() }, enabled = !state.battleBusy, modifier = Modifier.weight(1f).height(48.dp), colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("ACCEPT DUEL", fontWeight = FontWeight.Black) }
+                                OutlinedButton(onClick = { viewModel.surrenderBattle() }, enabled = !state.battleBusy, modifier = Modifier.height(48.dp)) { Text("DECLINE", fontWeight = FontWeight.Bold) }
+                            }
                         } else if (battle.status == "pending") {
                             Text("Waiting for your friend to accept.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+                            TextButton(onClick = { viewModel.surrenderBattle() }, enabled = !state.battleBusy) { Text("CANCEL CHALLENGE", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
                         }
                         if (battle.status == "active") {
                             val yourTurn = (battle.turn % 2 == 0 && battle.playerOneId == userId) || (battle.turn % 2 == 1 && battle.playerTwoId == userId)
@@ -1034,27 +1090,6 @@ private fun Int?.orZero(): Int = this ?: 0
 
 @Composable
 private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
-    if (state.publicProfileUserId != null) {
-        AlertDialog(
-            onDismissRequest = viewModel::dismissPublicProfile,
-            title = { Text(state.selectedPublicProfile?.username ?: "Trailblazer profile") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (state.publicProfileLoading) CircularProgressIndicator(color = LeafDeep)
-                    state.publicProfileError?.let { error ->
-                        Text(error, color = Color(0xFFB3261E))
-                        TextButton(onClick = { state.publicProfileUserId?.let(viewModel::showPublicProfile) }) { Text("RETRY") }
-                    }
-                    state.selectedPublicProfile?.let { profile ->
-                        Text("Level ${profile.level} · ${profile.xp} XP", color = Ink, fontWeight = FontWeight.Bold)
-                        Text(if (profile.characterType == "unselected") "Choosing a companion" else "${profile.characterType.replaceFirstChar { it.uppercase() }} companion · level ${profile.characterLevel}", color = Muted)
-                        Text("Routes and live location are private.", color = Muted, fontSize = 12.sp)
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = viewModel::dismissPublicProfile) { Text("CLOSE") } },
-        )
-    }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 18.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Text("THE TRAIL CREW", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
@@ -1066,11 +1101,12 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
         items(state.friendSearchResults, key = { "search:${it.id}" }) { person ->
             val connected = state.friends.friends.any { it.id == person.id }
             val sent = state.friends.pendingSent.any { it.id == person.id }
+            val received = state.friends.pendingReceived.any { it.id == person.id }
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(person.username.take(1).uppercase(), color = Sky, fontWeight = FontWeight.Black, fontSize = 18.sp, modifier = Modifier.clip(CircleShape).background(Sky.copy(alpha = .15f)).padding(11.dp))
                     Column(Modifier.weight(1f).clickable { viewModel.showPublicProfile(person.id) }.padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
-                    OutlinedButton(onClick = { viewModel.requestFriend(person.id) }, enabled = !connected && !sent) { Text(if (connected) "FRIENDS" else if (sent) "SENT" else "ADD", fontSize = 10.sp, fontWeight = FontWeight.Black) }
+                    OutlinedButton(onClick = { if (received) viewModel.acceptFriend(person.id) else viewModel.requestFriend(person.id) }, enabled = !connected && !sent) { Text(if (connected) "FRIENDS" else if (received) "ACCEPT" else if (sent) "SENT" else "ADD", fontSize = 10.sp, fontWeight = FontWeight.Black) }
                 }
             }
         }
@@ -1106,10 +1142,13 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Crew board", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = { viewModel.setLeaderboardScope("friends") }) { Text("FRIENDS", color = if (state.leaderboardScope == "friends") LeafDeep else Muted, fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                TextButton(onClick = { viewModel.setLeaderboardScope("all") }) { Text("ALL", color = if (state.leaderboardScope == "all") LeafDeep else Muted, fontSize = 9.sp, fontWeight = FontWeight.Black) }
                 TextButton(onClick = { viewModel.setLeaderboardType("fitness") }) { Text("FITNESS", color = if (state.leaderboardType == "fitness") LeafDeep else Muted, fontSize = 9.sp, fontWeight = FontWeight.Black) }
                 TextButton(onClick = { viewModel.setLeaderboardType("combat") }) { Text("DUEL", color = if (state.leaderboardType == "combat") LeafDeep else Muted, fontSize = 9.sp, fontWeight = FontWeight.Black) }
             }
         }
+        if (state.leaderboard.isEmpty()) item { Text("No leaderboard entries yet.", color = Muted, fontSize = 12.sp) }
         items(state.leaderboard, key = { "rank:${it.id}" }) { row ->
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(Color.White).padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("#${row.rank}", color = LeafDeep, fontWeight = FontWeight.Black, modifier = Modifier.width(42.dp))

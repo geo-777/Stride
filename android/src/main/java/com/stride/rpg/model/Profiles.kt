@@ -49,8 +49,10 @@ data class BattleState(
     val winnerId: String?,
     val snapshots: Map<String, BattleSnapshot> = emptyMap(),
     val turnDeadline: String? = null,
+    val playerUsernames: Map<String, String> = emptyMap(),
+    val endReason: String? = null,
 )
-data class BattleSnapshot(val maxHp: Int, val attack: Int, val defense: Int, val loadout: List<String>)
+data class BattleSnapshot(val maxHp: Int, val attack: Int, val defense: Int, val loadout: List<String>, val characterType: String? = null)
 data class ActivitySummary(
     val id: String,
     val mode: String,
@@ -78,12 +80,14 @@ fun itemDisplayName(code: String): String = when (code) {
     else -> code.replace('-', ' ').replaceFirstChar { it.uppercase() }
 }
 
-fun CharacterProfile.displayName(): String = when (type) {
+fun starterDisplayName(type: String?): String = when (type) {
     "fox" -> "Moss"
     "bear" -> "Bramble"
     "wolf" -> "Pip"
     else -> "Trail pal"
 }
+
+fun CharacterProfile.displayName(): String = starterDisplayName(type)
 
 fun CharacterProfile.xpProgress(): Float {
     val currentFloor = 100 * level * (level + 1)

@@ -206,11 +206,40 @@ func (s *Server) restore(payload []byte) error {
 	for id, saved := range state.Battles {
 		battle := saved.Record
 		battle.Defending = saved.Defending
+		if len(battle.PlayerUsernames) == 0 {
+			battle.PlayerUsernames = s.battleUsernamesLocked(battle.PlayerOne, battle.PlayerTwo)
+		}
 		s.battles[id] = &battle
 	}
 	s.appliedKeys = state.AppliedKeys
 	s.friends = state.Friends
 	s.friendRequests = state.FriendRequests
+	for id := range s.users {
+		if s.inventory[id] == nil {
+			s.inventory[id] = map[string]int{}
+		}
+		if s.claims[id] == nil {
+			s.claims[id] = map[string]bool{}
+		}
+		if s.itemLevels[id] == nil {
+			s.itemLevels[id] = map[string]int{}
+		}
+		if s.equipment[id] == nil {
+			s.equipment[id] = map[string]string{}
+		}
+		if s.moves[id] == nil {
+			s.moves[id] = map[int]string{}
+		}
+		if s.appliedKeys[id] == nil {
+			s.appliedKeys[id] = map[string]bool{}
+		}
+		if s.friends[id] == nil {
+			s.friends[id] = map[string]bool{}
+		}
+		if s.friendRequests[id] == nil {
+			s.friendRequests[id] = map[string]bool{}
+		}
+	}
 	return nil
 }
 

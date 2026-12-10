@@ -93,7 +93,7 @@ interface StrideRepository {
     suspend fun requestFriend(token: String, userId: String)
     suspend fun acceptFriend(token: String, userId: String)
     suspend fun rejectFriend(token: String, userId: String)
-    suspend fun leaderboard(token: String, type: String): List<LeaderboardRow>
+    suspend fun leaderboard(token: String, type: String, scope: String = "friends"): List<LeaderboardRow>
     suspend fun createBattle(token: String, opponentId: String): BattleState
     suspend fun acceptBattle(token: String, battleId: String): BattleState
     suspend fun battleAction(token: String, battleId: String, action: String, idempotencyKey: String): BattleState
@@ -271,8 +271,8 @@ class HttpStrideRepository(
         request("POST", "/friends/$userId/reject", JSONObject(), token)
     }
 
-    override suspend fun leaderboard(token: String, type: String): List<LeaderboardRow> {
-        val rows = request("GET", "/leaderboards?type=$type&scope=friends", token = token).optJSONArray("entries") ?: JSONArray()
+    override suspend fun leaderboard(token: String, type: String, scope: String): List<LeaderboardRow> {
+        val rows = request("GET", "/leaderboards?type=$type&scope=$scope", token = token).optJSONArray("entries") ?: JSONArray()
         return buildList {
             for (index in 0 until rows.length()) {
                 val row = rows.getJSONObject(index)
@@ -404,7 +404,7 @@ class HttpStrideRepository(
         val json = request("POST", "/activities/$activityId/finish", JSONObject(), token)
         val activity = json.getJSONObject("activity").toActivityRecord().copy(xpAwarded = json.optInt("xp_awarded", 0))
         val user = json.getJSONObject("user").let {
-            UserProfile(it.getString("id"), it.getString("username"), it.optInt("xp", 0), it.optInt("level", 0))
+            UserProfile(it.getString("id"), it.getString("username"), it.optInt("xp", 0), it.optInt("level", 0), it.optBoolean("share_nearby"))
         }
         return ActivityFinish(activity, json.optInt("xp_awarded", 0), user)
     }
@@ -416,14 +416,6 @@ class HttpStrideRepository(
         token: String? = null,
         headers: Map<String, String> = emptyMap(),
     ): JSONObject = JSONObject(requestText(method, path, body, token, headers))
-
-    private suspend fun requestArray(
-        method: String,
-        path: String,
-        body: JSONObject? = null,
-        token: String? = null,
-        headers: Map<String, String> = emptyMap(),
-    ): JSONArray = JSONArray(requestText(method, path, body, token, headers))
 
     private suspend fun requestText(
         method: String,
@@ -510,7 +502,13 @@ class HttpStrideRepository(
                 val snapshot = snapshotsJson.optJSONObject(key) ?: continue
                 val loadoutJson = snapshot.optJSONArray("loadout") ?: JSONArray()
                 val loadout = buildList { for (index in 0 until loadoutJson.length()) add(loadoutJson.getString(index)) }
-                put(key, BattleSnapshot(snapshot.optInt("max_hp", 100), snapshot.optInt("attack", 0), snapshot.optInt("defense", 0), loadout))
+                put(key, BattleSnapshot(
+                    maxHp = snapshot.optInt("max_hp", 100),
+                    attack = snapshot.optInt("attack", 0),
+                    defense = snapshot.optInt("defense", 0),
+                    loadout = loadout,
+                    characterType = snapshot.optString("character_type").takeUnless { it.isBlank() || it == "null" },
+                ))
             }
         }
         return BattleState(
@@ -518,6 +516,8 @@ class HttpStrideRepository(
             status = getString("status"), turn = optInt("turn"), hp = hp, energy = energy,
             winnerId = optString("winner_id").takeUnless { it.isBlank() || it == "null" }, snapshots = snapshots,
             turnDeadline = optString("turn_deadline").takeUnless { it.isBlank() || it == "null" },
+            playerUsernames = optJSONObject("player_usernames").toStringMap(),
+            endReason = optString("end_reason").takeUnless { it.isBlank() || it == "null" },
         )
     }
     private fun JSONObject?.toIntMap(): Map<String, Int> = this?.let { value ->
