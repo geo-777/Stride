@@ -1,0 +1,1209 @@
+package api
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/bcrypt"
+	"stride/backend/internal/store"
+)
+
+type User struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	XP       int    `json:"xp"`
+	Level    int    `json:"level"`
+}
+type userRecord struct {
+	User
+	passwordHash []byte
+	CombatRating int `json:"combat_rating"`
+}
+type Activity struct {
+	ID                    string    `json:"id"`
+	Mode                  string    `json:"mode"`
+	Status                string    `json:"status"`
+	VerifiedDistanceM     int       `json:"verified_distance_m"`
+	MilestonesAwarded     int       `json:"milestones_awarded"`
+	DurationSeconds       int       `json:"duration_seconds"`
+	XP                    AwardedXP `json:"xp_awarded"`
+	NextSequence          int       `json:"next_sequence"`
+	LastLat               float64   `json:"-"`
+	LastLon               float64   `json:"-"`
+	LastAt                time.Time `json:"-"`
+	LastAccuracyM         float64   `json:"-"`
+	StartedAt             time.Time `json:"-"`
+	PausedAt              time.Time `json:"-"`
+	pausedDuration        time.Duration
+	verifiedDistanceExact float64
+}
+type AwardedXP int
+type Spawn struct {
+	ID                string          `json:"id"`
+	Lat               float64         `json:"latitude"`
+	Lon               float64         `json:"longitude"`
+	Item              string          `json:"item"`
+	OwnerID           string          `json:"-"`
+	MinLevel          int             `json:"min_user_level"`
+	ExpiresAt         time.Time       `json:"expires_at"`
+	RequiredDistanceM int             `json:"required_distance_m"`
+	Capacity          int             `json:"capacity"`
+	Remaining         int             `json:"remaining"`
+	ClaimedBy         map[string]bool `json:"-"`
+}
+type itemDefinition struct {
+	Kind    string
+	Card    bool
+	Attack  int
+	Defense int
+}
+type CombatSnapshot struct {
+	MaxHP   int      `json:"max_hp"`
+	Attack  int      `json:"attack"`
+	Defense int      `json:"defense"`
+	Loadout []string `json:"loadout"`
+}
+type Battle struct {
+	ID           string                    `json:"id"`
+	PlayerOne    string                    `json:"player_one_id"`
+	PlayerTwo    string                    `json:"player_two_id"`
+	Status       string                    `json:"status"`
+	Turn         int                       `json:"turn"`
+	HP           map[string]int            `json:"hp"`
+	Energy       map[string]int            `json:"energy"`
+	Snapshots    map[string]CombatSnapshot `json:"snapshots"`
+	TurnDeadline time.Time                 `json:"turn_deadline"`
+	EndReason    string                    `json:"end_reason,omitempty"`
+	Winner       string                    `json:"winner_id,omitempty"`
+	Defending    string                    `json:"-"`
+}
+
+type Server struct {
+	mu               sync.Mutex
+	requestMu        sync.Mutex
+	secret           []byte
+	users            map[string]*userRecord
+	byName           map[string]string
+	activities       map[string]*Activity
+	activityOwner    map[string]string
+	characters       map[string]string
+	characterXP      map[string]int
+	spawns           map[string]*Spawn
+	configuredSpawns map[string]Spawn
+	inventory        map[string]map[string]int
+	claims           map[string]map[string]bool
+	items            map[string]itemDefinition
+	itemLevels       map[string]map[string]int
+	equipment        map[string]map[string]string
+	moves            map[string]map[int]string
+	battles          map[string]*Battle
+	appliedKeys      map[string]map[string]bool
+	friends          map[string]map[string]bool
+	friendRequests   map[string]map[string]bool
+	stateStore       store.Store
+}
+
+func NewServer(secret []byte) *Server {
+	s := &Server{secret: append([]byte(nil), secret...), users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{"trail-snack": {Kind: "food"}, "iron-guard": {Kind: "armour", Card: true, Defense: 8}, "quick-strike": {Kind: "move", Card: true, Attack: 3}}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
+	return s
+}
+func (s *Server) SetStore(stateStore store.Store) { s.stateStore = stateStore }
+
+func (s *Server) Handler() http.Handler {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(func(c *gin.Context) { c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20); c.Next() })
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
+	auth := r.Group("/auth")
+	auth.Use(s.persistence())
+	auth.POST("/register", s.register)
+	auth.POST("/login", s.login)
+	protected := r.Group("/")
+	protected.Use(s.persistence())
+	protected.Use(s.authenticate())
+	protected.GET("/users/me", s.me)
+	protected.POST("/characters/select", s.selectCharacter)
+	protected.GET("/characters/types", s.characterTypes)
+	protected.GET("/characters/me", s.character)
+	protected.POST("/activities/start", s.startActivity)
+	protected.POST("/activities/:id/pause", s.pauseActivity)
+	protected.POST("/activities/:id/resume", s.resumeActivity)
+	protected.POST("/activities/:id/samples", s.samples)
+	protected.POST("/activities/:id/finish", s.finishActivity)
+	protected.GET("/activities", s.listActivities)
+	protected.GET("/users/search", s.searchUsers)
+	protected.POST("/friends/request", s.friendRequest)
+	protected.POST("/friends/:id/accept", s.acceptFriend)
+	protected.POST("/friends/:id/reject", s.rejectFriend)
+	protected.GET("/friends", s.listFriends)
+	protected.GET("/leaderboards", s.leaderboard)
+	protected.GET("/spawns/nearby", s.nearby)
+	protected.POST("/spawns/:id/claim", s.claim)
+	protected.GET("/inventory", s.getInventory)
+	protected.POST("/characters/feed", s.feed)
+	protected.POST("/inventory/:item/upgrade", s.upgrade)
+	protected.POST("/characters/equip", s.equip)
+	protected.POST("/characters/moves", s.equipMove)
+	protected.POST("/battles", s.createBattle)
+	protected.POST("/battles/:id/accept", s.acceptBattle)
+	protected.POST("/battles/:id/actions", s.battleAction)
+	protected.POST("/battles/:id/surrender", s.surrenderBattle)
+	protected.GET("/battles/:id", s.getBattle)
+	return r
+}
+func (s *Server) Run(addr string) error {
+	server := &http.Server{Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
+	return server.ListenAndServe()
+}
+func writeError(c *gin.Context, status int, message string) { c.JSON(status, gin.H{"error": message}) }
+func id(prefix string) string {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		panic("cryptographic randomness unavailable: " + err.Error())
+	}
+	return prefix + "-" + hex.EncodeToString(value[:])
+}
+func validUsername(v string) bool {
+	if len(v) < 3 || len(v) > 24 {
+		return false
+	}
+	for _, r := range v {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) register(c *gin.Context) {
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil || !validUsername(in.Username) || len(in.Password) < 10 || len(in.Password) > 72 {
+		writeError(c, 400, "username must be 3-24 letters, numbers or underscores and password must be 10-72 bytes")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeError(c, 500, "could not create account")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := strings.ToLower(in.Username)
+	if _, ok := s.byName[key]; ok {
+		writeError(c, 409, "username is already taken")
+		return
+	}
+	u := &userRecord{User: User{ID: id("usr"), Username: in.Username}, passwordHash: hash}
+	s.users[u.ID] = u
+	s.byName[key] = u.ID
+	s.inventory[u.ID] = map[string]int{}
+	s.claims[u.ID] = map[string]bool{}
+	s.itemLevels[u.ID] = map[string]int{}
+	s.equipment[u.ID] = map[string]string{}
+	s.moves[u.ID] = map[int]string{}
+	s.appliedKeys[u.ID] = map[string]bool{}
+	s.friends[u.ID] = map[string]bool{}
+	s.friendRequests[u.ID] = map[string]bool{}
+	token, err := s.issue(u.ID)
+	if err != nil {
+		writeError(c, 500, "could not create session")
+		return
+	}
+	c.JSON(201, gin.H{"user": u.User, "token": token})
+}
+func (s *Server) login(c *gin.Context) {
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		writeError(c, 400, "invalid request")
+		return
+	}
+	s.mu.Lock()
+	u := s.users[s.byName[strings.ToLower(in.Username)]]
+	var user User
+	var passwordHash []byte
+	if u != nil {
+		user, passwordHash = u.User, append([]byte(nil), u.passwordHash...)
+	}
+	s.mu.Unlock()
+	if passwordHash == nil || bcrypt.CompareHashAndPassword(passwordHash, []byte(in.Password)) != nil {
+		writeError(c, 401, "invalid username or password")
+		return
+	}
+	token, err := s.issue(user.ID)
+	if err != nil {
+		writeError(c, 500, "could not create session")
+		return
+	}
+	c.JSON(200, gin.H{"user": user, "token": token})
+}
+func (s *Server) issue(uid string) (string, error) {
+	if len(s.secret) < 32 {
+		return "", errors.New("JWT signing secret must contain at least 32 bytes")
+	}
+	header, _ := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	payload, _ := json.Marshal(map[string]any{"sub": uid, "exp": time.Now().Add(24 * time.Hour).Unix()})
+	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, s.secret)
+	_, _ = mac.Write([]byte(unsigned))
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+func (s *Server) parseToken(token string) (string, error) {
+	if len(s.secret) < 32 {
+		return "", errors.New("JWT signing secret must contain at least 32 bytes")
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", errors.New("malformed token")
+	}
+	mac := hmac.New(sha256.New, s.secret)
+	_, _ = mac.Write([]byte(parts[0] + "." + parts[1]))
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || !hmac.Equal(sig, mac.Sum(nil)) {
+		return "", errors.New("invalid signature")
+	}
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", errors.New("invalid header")
+	}
+	var header struct {
+		Algorithm string `json:"alg"`
+		Type      string `json:"typ"`
+	}
+	if json.Unmarshal(headerJSON, &header) != nil || header.Algorithm != "HS256" || header.Type != "JWT" {
+		return "", errors.New("invalid header")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", errors.New("invalid claims")
+	}
+	var claims struct {
+		Subject string `json:"sub"`
+		Exp     int64  `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Subject == "" || time.Now().Unix() >= claims.Exp {
+		return "", errors.New("expired token")
+	}
+	return claims.Subject, nil
+}
+func (s *Server) authenticate() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := strings.Fields(c.GetHeader("Authorization"))
+		if len(header) != 2 || !strings.EqualFold(header[0], "Bearer") {
+			writeError(c, 401, "authentication required")
+			c.Abort()
+			return
+		}
+		raw := header[1]
+		uid, err := s.parseToken(raw)
+		if err != nil {
+			writeError(c, 401, "authentication required")
+			c.Abort()
+			return
+		}
+		s.mu.Lock()
+		_, ok := s.users[uid]
+		s.mu.Unlock()
+		if !ok {
+			writeError(c, 401, "authentication required")
+			c.Abort()
+			return
+		}
+		c.Set("uid", uid)
+		c.Next()
+	}
+}
+func uid(c *gin.Context) string { v, _ := c.Get("uid"); return v.(string) }
+func (s *Server) me(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.JSON(200, s.users[uid(c)].User)
+}
+func (s *Server) selectCharacter(c *gin.Context) {
+	var in struct {
+		Type string `json:"type"`
+	}
+	if c.ShouldBindJSON(&in) != nil || (in.Type != "wolf" && in.Type != "bear" && in.Type != "fox") {
+		writeError(c, 400, "choose wolf, bear or fox")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	if s.characters[user] != "" {
+		writeError(c, 409, "starter already selected")
+		return
+	}
+	s.characters[user] = in.Type
+	c.JSON(201, gin.H{"type": in.Type, "level": 0, "xp": 0})
+}
+func (s *Server) character(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	kind := s.characters[user]
+	if kind == "" {
+		kind = "unselected"
+	}
+	equipment := map[string]string{}
+	for slot, item := range s.equipment[user] {
+		equipment[slot] = item
+	}
+	moves := map[int]string{}
+	for slot, item := range s.moves[user] {
+		moves[slot] = item
+	}
+	c.JSON(200, gin.H{"type": kind, "level": 0, "xp": s.characterXP[user], "equipment": equipment, "moves": moves})
+}
+func (s *Server) characterTypes(c *gin.Context) {
+	c.JSON(200, gin.H{"items": []gin.H{{"id": "wolf", "class": "assassin"}, {"id": "bear", "class": "guardian"}, {"id": "fox", "class": "mage"}}})
+}
+
+func (s *Server) startActivity(c *gin.Context) {
+	var in struct {
+		Mode string `json:"mode"`
+	}
+	if c.ShouldBindJSON(&in) != nil || (in.Mode != "walking" && in.Mode != "running" && in.Mode != "cycling") {
+		writeError(c, 400, "mode must be walking, running or cycling")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	if s.characters[user] == "" {
+		writeError(c, 409, "select a starter before tracking activity")
+		return
+	}
+	for activityID, existing := range s.activities {
+		if s.activityOwner[activityID] == user && existing.Status == "active" {
+			writeError(c, 409, "finish the active activity before starting another")
+			return
+		}
+	}
+	a := &Activity{ID: id("act"), Mode: in.Mode, Status: "active", NextSequence: 0, StartedAt: time.Now()}
+	s.activities[a.ID] = a
+	s.activityOwner[a.ID] = user
+	c.JSON(201, a)
+}
+func (s *Server) pauseActivity(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := c.Param("id")
+	a := s.activities[id]
+	if a == nil || s.activityOwner[id] != uid(c) {
+		writeError(c, 404, "activity not found")
+		return
+	}
+	if a.Status == "paused" {
+		c.JSON(200, a)
+		return
+	}
+	if a.Status != "active" {
+		writeError(c, 409, "activity is not active")
+		return
+	}
+	a.Status = "paused"
+	a.PausedAt = time.Now()
+	c.JSON(200, a)
+}
+func (s *Server) resumeActivity(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := c.Param("id")
+	a := s.activities[id]
+	if a == nil || s.activityOwner[id] != uid(c) {
+		writeError(c, 404, "activity not found")
+		return
+	}
+	if a.Status == "active" {
+		c.JSON(200, a)
+		return
+	}
+	if a.Status != "paused" {
+		writeError(c, 409, "activity is not paused")
+		return
+	}
+	a.pausedDuration += time.Since(a.PausedAt)
+	a.PausedAt = time.Time{}
+	a.Status = "active"
+	a.LastAt = time.Time{}
+	c.JSON(200, a)
+}
+func (s *Server) samples(c *gin.Context) {
+	var in struct {
+		Samples []struct {
+			Sequence  int       `json:"sequence"`
+			Timestamp time.Time `json:"timestamp"`
+			Latitude  float64   `json:"latitude"`
+			Longitude float64   `json:"longitude"`
+			AccuracyM float64   `json:"accuracy_m"`
+		} `json:"samples"`
+	}
+	if c.ShouldBindJSON(&in) != nil || len(in.Samples) == 0 || len(in.Samples) > 500 {
+		writeError(c, 400, "samples must contain 1-500 points")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.activities[c.Param("id")]
+	if a == nil || s.activityOwner[c.Param("id")] != uid(c) || a.Status != "active" {
+		writeError(c, 404, "active activity not found")
+		return
+	}
+	seq, lat, lon, lastAt, accuracy := a.NextSequence, a.LastLat, a.LastLon, a.LastAt, a.LastAccuracyM
+	distanceExact := a.verifiedDistanceExact
+	for _, p := range in.Samples {
+		if p.Sequence != seq || p.Latitude < -90 || p.Latitude > 90 || p.Longitude < -180 || p.Longitude > 180 || p.AccuracyM < 0 || p.AccuracyM > 100 || p.Timestamp.IsZero() || p.Timestamp.Before(a.StartedAt.Add(-5*time.Second)) || p.Timestamp.After(time.Now().Add(5*time.Second)) {
+			writeError(c, 422, "invalid or out-of-order sample")
+			return
+		}
+		if !lastAt.IsZero() {
+			if !p.Timestamp.After(lastAt) {
+				writeError(c, 422, "sample timestamps must increase")
+				return
+			}
+			segment := haversine(lat, lon, p.Latitude, p.Longitude)
+			seconds := p.Timestamp.Sub(lastAt).Seconds()
+			if seconds > 0 && segment/seconds <= 12 && p.AccuracyM <= 50 {
+				distanceExact += segment
+			}
+		}
+		seq++
+		lat, lon, lastAt, accuracy = p.Latitude, p.Longitude, p.Timestamp, p.AccuracyM
+	}
+	threshold := map[string]int{"walking": 300, "running": 500, "cycling": 1500}[a.Mode]
+	newMilestones := int(distanceExact / float64(threshold))
+	earned := newMilestones - a.MilestonesAwarded
+	if earned > 0 {
+		s.inventory[uid(c)]["trail-snack"] += earned
+		a.MilestonesAwarded = newMilestones
+	}
+	a.NextSequence, a.LastLat, a.LastLon, a.LastAt, a.verifiedDistanceExact = seq, lat, lon, lastAt, distanceExact
+	a.LastAccuracyM = accuracy
+	a.VerifiedDistanceM = int(distanceExact)
+	c.JSON(200, gin.H{"next_sequence": a.NextSequence, "verified_distance_m": a.VerifiedDistanceM, "milestone_rewards_awarded": earned})
+}
+func haversine(lat1, lon1, lat2, lon2 float64) float64 {
+	const r = 6371000
+	toRad := func(v float64) float64 { return v * math.Pi / 180 }
+	dLat := toRad(lat2 - lat1)
+	dLon := toRad(lon2 - lon1)
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) + math.Cos(toRad(lat1))*math.Cos(toRad(lat2))*math.Sin(dLon/2)*math.Sin(dLon/2)
+	return 2 * r * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+}
+func (s *Server) finishActivity(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.activities[c.Param("id")]
+	if a == nil || s.activityOwner[c.Param("id")] != uid(c) {
+		writeError(c, 404, "activity not found")
+		return
+	}
+	if a.Status == "finished" {
+		c.JSON(200, gin.H{"activity": a, "xp_awarded": int(a.XP), "user": s.users[uid(c)].User})
+		return
+	}
+	if a.Status != "active" && a.Status != "paused" {
+		writeError(c, 409, "activity cannot be finished")
+		return
+	}
+	previousStatus := a.Status
+	end := time.Now()
+	if previousStatus == "paused" {
+		end = a.PausedAt
+	}
+	a.DurationSeconds = int((end.Sub(a.StartedAt) - a.pausedDuration).Seconds())
+	if a.DurationSeconds < 0 {
+		a.DurationSeconds = 0
+	}
+	a.Status = "finished"
+	rate := map[string]int{"walking": 100, "running": 150, "cycling": 40}[a.Mode]
+	gain := a.VerifiedDistanceM * rate / 1000
+	a.XP = AwardedXP(gain)
+	u := s.users[uid(c)]
+	u.XP += gain
+	u.Level = levelForXP(u.XP)
+	c.JSON(200, gin.H{"activity": a, "xp_awarded": gain, "user": u.User})
+}
+func levelForXP(xp int) int {
+	level := 0
+	for xp >= 200*(level+1) {
+		xp -= 200 * (level + 1)
+		level++
+	}
+	return level
+}
+func (s *Server) listActivities(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []*Activity{}
+	for id, a := range s.activities {
+		if s.activityOwner[id] == uid(c) {
+			out = append(out, a)
+		}
+	}
+	c.JSON(200, out)
+}
+
+func (s *Server) searchUsers(c *gin.Context) {
+	query := strings.ToLower(strings.TrimSpace(c.Query("q")))
+	if len(query) < 2 || len(query) > 24 {
+		writeError(c, 400, "q must be 2-24 characters")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := []gin.H{}
+	for id, user := range s.users {
+		if id != uid(c) && strings.Contains(strings.ToLower(user.Username), query) {
+			result = append(result, gin.H{"id": user.ID, "username": user.Username, "level": user.Level})
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i]["username"].(string) < result[j]["username"].(string) })
+	if len(result) > 20 {
+		result = result[:20]
+	}
+	c.JSON(200, gin.H{"users": result})
+}
+func (s *Server) friendRequest(c *gin.Context) {
+	var in struct {
+		ReceiverID string `json:"receiver_id"`
+	}
+	if c.ShouldBindJSON(&in) != nil || in.ReceiverID == "" {
+		writeError(c, 400, "receiver_id is required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	requester := uid(c)
+	if requester == in.ReceiverID || s.users[in.ReceiverID] == nil {
+		writeError(c, 404, "user not found")
+		return
+	}
+	if s.friends[requester][in.ReceiverID] || s.friendRequests[in.ReceiverID][requester] || s.friendRequests[requester][in.ReceiverID] {
+		writeError(c, 409, "friend request already exists")
+		return
+	}
+	s.friendRequests[in.ReceiverID][requester] = true
+	c.JSON(201, gin.H{"status": "pending", "receiver_id": in.ReceiverID})
+}
+func (s *Server) acceptFriend(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	receiver, requester := uid(c), c.Param("id")
+	if !s.friendRequests[receiver][requester] {
+		writeError(c, 404, "pending friend request not found")
+		return
+	}
+	delete(s.friendRequests[receiver], requester)
+	s.friends[receiver][requester] = true
+	s.friends[requester][receiver] = true
+	c.JSON(200, gin.H{"status": "accepted", "friend_id": requester})
+}
+func (s *Server) rejectFriend(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	receiver, requester := uid(c), c.Param("id")
+	if !s.friendRequests[receiver][requester] {
+		writeError(c, 404, "pending friend request not found")
+		return
+	}
+	delete(s.friendRequests[receiver], requester)
+	c.JSON(200, gin.H{"status": "rejected"})
+}
+func (s *Server) listFriends(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	friends := []gin.H{}
+	for id := range s.friends[user] {
+		if friend := s.users[id]; friend != nil {
+			friends = append(friends, gin.H{"id": friend.ID, "username": friend.Username, "level": friend.Level})
+		}
+	}
+	sort.Slice(friends, func(i, j int) bool { return friends[i]["username"].(string) < friends[j]["username"].(string) })
+	pending := []gin.H{}
+	for id := range s.friendRequests[user] {
+		if friend := s.users[id]; friend != nil {
+			pending = append(pending, gin.H{"id": friend.ID, "username": friend.Username})
+		}
+	}
+	c.JSON(200, gin.H{"friends": friends, "pending_received": pending})
+}
+func (s *Server) leaderboard(c *gin.Context) {
+	kind := c.DefaultQuery("type", "fitness")
+	scope := c.DefaultQuery("scope", "all")
+	if kind != "fitness" && kind != "combat" {
+		writeError(c, 400, "type must be fitness or combat")
+		return
+	}
+	if scope != "all" && scope != "friends" {
+		writeError(c, 400, "scope must be all or friends")
+		return
+	}
+	limit := 20
+	if raw := c.Query("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			writeError(c, 400, "limit must be between 1 and 100")
+			return
+		}
+		limit = parsed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	rows := []gin.H{}
+	for id, record := range s.users {
+		if scope == "friends" && id != user && !s.friends[user][id] {
+			continue
+		}
+		score := record.XP
+		if kind == "combat" {
+			score = record.CombatRating
+		}
+		rows = append(rows, gin.H{"id": record.ID, "username": record.Username, "level": record.Level, "score": score})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i]["score"].(int), rows[j]["score"].(int)
+		if a == b {
+			return rows[i]["username"].(string) < rows[j]["username"].(string)
+		}
+		return a > b
+	})
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	for i := range rows {
+		rows[i]["rank"] = i + 1
+	}
+	c.JSON(200, gin.H{"type": kind, "scope": scope, "entries": rows})
+}
+
+// AddSpawn inserts a location vetted by an operator. It is intentionally not exposed as a public API.
+func (s *Server) AddSpawn(spawn Spawn) error {
+	if spawn.ID == "" || spawn.Item == "" || spawn.Lat < -90 || spawn.Lat > 90 || spawn.Lon < -180 || spawn.Lon > 180 || spawn.Capacity < 1 || spawn.MinLevel < 0 || spawn.RequiredDistanceM < 0 || !spawn.ExpiresAt.After(time.Now()) {
+		return fmt.Errorf("invalid spawn")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[spawn.Item]; !ok {
+		return fmt.Errorf("spawn item is not configured")
+	}
+	if _, exists := s.spawns[spawn.ID]; exists {
+		return fmt.Errorf("spawn already exists")
+	}
+	if _, exists := s.configuredSpawns[spawn.ID]; exists {
+		return fmt.Errorf("spawn already exists")
+	}
+	spawn.Remaining = spawn.Capacity
+	spawn.ClaimedBy = map[string]bool{}
+	s.configuredSpawns[spawn.ID] = spawn
+	copy := spawn
+	s.spawns[spawn.ID] = &copy
+	return nil
+}
+
+func (s *Server) nearby(c *gin.Context) {
+	var lat, lon float64
+	if parsed, err := strconv.ParseFloat(c.Query("latitude"), 64); err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		writeError(c, 400, "valid latitude and longitude are required")
+		return
+	} else {
+		lat = parsed
+	}
+	if parsed, err := strconv.ParseFloat(c.Query("longitude"), 64); err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || lat < -90 || lat > 90 || parsed < -180 || parsed > 180 {
+		writeError(c, 400, "valid latitude and longitude are required")
+		return
+	} else {
+		lon = parsed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	items := []gin.H{}
+	now := time.Now()
+	for _, spawn := range s.spawns {
+		if spawn.ExpiresAt.Before(now) || spawn.Remaining < 1 || (spawn.OwnerID != "" && spawn.OwnerID != user) || haversine(lat, lon, spawn.Lat, spawn.Lon) > 5000 {
+			continue
+		}
+		items = append(items, gin.H{"id": spawn.ID, "item": spawn.Item, "latitude": spawn.Lat, "longitude": spawn.Lon, "min_user_level": spawn.MinLevel, "required_distance_m": spawn.RequiredDistanceM, "remaining": spawn.Remaining, "locked": s.users[user].Level < spawn.MinLevel, "expires_at": spawn.ExpiresAt})
+	}
+	c.JSON(200, gin.H{"items": items})
+}
+
+func (s *Server) claim(c *gin.Context) {
+	var in struct {
+		ActivityID string `json:"activity_id"`
+	}
+	if c.ShouldBindJSON(&in) != nil || in.ActivityID == "" {
+		writeError(c, 400, "activity_id is required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	spawn := s.spawns[c.Param("id")]
+	if spawn == nil || (spawn.OwnerID != "" && spawn.OwnerID != user) {
+		writeError(c, 404, "spawn not found")
+		return
+	}
+	if spawn.ExpiresAt.Before(time.Now()) {
+		writeError(c, 409, "spawn expired")
+		return
+	}
+	if spawn.Remaining < 1 {
+		writeError(c, 409, "spawn has been claimed")
+		return
+	}
+	if spawn.ClaimedBy[user] {
+		writeError(c, 409, "spawn already claimed by this user")
+		return
+	}
+	activity := s.activities[in.ActivityID]
+	if activity == nil || s.activityOwner[in.ActivityID] != user || activity.Status != "active" {
+		writeError(c, 409, "an active eligible activity is required")
+		return
+	}
+	if activity.VerifiedDistanceM < spawn.RequiredDistanceM || time.Since(activity.LastAt) > 5*time.Minute || activity.LastAt.IsZero() || activity.LastAccuracyM > 50 || haversine(activity.LastLat, activity.LastLon, spawn.Lat, spawn.Lon) > 50 {
+		writeError(c, 409, "activity distance or proximity requirement not met")
+		return
+	}
+	if s.users[user].Level < spawn.MinLevel {
+		writeError(c, 403, "user level requirement not met")
+		return
+	}
+	if _, exists := s.items[spawn.Item]; !exists {
+		writeError(c, 409, "spawn item is not configured")
+		return
+	}
+	spawn.Remaining--
+	spawn.ClaimedBy[user] = true
+	s.claims[user][spawn.ID] = true
+	s.inventory[user][spawn.Item]++
+	c.JSON(200, gin.H{"spawn_id": spawn.ID, "item": spawn.Item, "quantity": s.inventory[user][spawn.Item], "remaining": spawn.Remaining})
+}
+
+func (s *Server) getInventory(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	items := map[string]gin.H{}
+	for item, quantity := range s.inventory[user] {
+		items[item] = gin.H{"quantity": quantity, "level": s.itemLevels[user][item], "type": s.items[item].Kind}
+	}
+	c.JSON(200, gin.H{"items": items})
+}
+func (s *Server) feed(c *gin.Context) {
+	var in struct {
+		Item string `json:"item"`
+	}
+	if c.ShouldBindJSON(&in) != nil || in.Item == "" {
+		writeError(c, 400, "invalid request")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	key := c.GetHeader("Idempotency-Key")
+	if len(key) < 8 || len(key) > 128 {
+		writeError(c, 400, "Idempotency-Key of 8-128 characters is required")
+		return
+	}
+	if s.appliedKeys[user]["feed:"+key] {
+		writeError(c, 409, "request already applied")
+		return
+	}
+	if s.characters[user] == "" {
+		writeError(c, 409, "select a starter before feeding")
+		return
+	}
+	inv := s.inventory[user]
+	if s.items[in.Item].Kind != "food" || inv[in.Item] < 1 {
+		writeError(c, 409, "food not available")
+		return
+	}
+	inv[in.Item]--
+	s.characterXP[user] += 25
+	s.appliedKeys[user]["feed:"+key] = true
+	c.JSON(200, gin.H{"character_xp_awarded": 25, "character_xp": s.characterXP[user], "remaining": inv[in.Item]})
+}
+
+func (s *Server) upgrade(c *gin.Context) {
+	var in struct{}
+	if c.ShouldBindJSON(&in) != nil {
+		writeError(c, 400, "invalid request")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user, item := uid(c), c.Param("item")
+	def, ok := s.items[item]
+	if !ok || !def.Card {
+		writeError(c, 404, "upgradeable item not found")
+		return
+	}
+	key := c.GetHeader("Idempotency-Key")
+	if len(key) < 8 || len(key) > 128 {
+		writeError(c, 400, "Idempotency-Key of 8-128 characters is required")
+		return
+	}
+	if s.appliedKeys[user]["upgrade:"+key] {
+		writeError(c, 409, "request already applied")
+		return
+	}
+	level := s.itemLevels[user][item]
+	cost := 1
+	if level > 0 {
+		cost = 5 * level
+	}
+	if s.inventory[user][item] < cost {
+		writeError(c, 409, "not enough cards")
+		return
+	}
+	s.inventory[user][item] -= cost
+	s.itemLevels[user][item] = level + 1
+	s.appliedKeys[user]["upgrade:"+key] = true
+	c.JSON(200, gin.H{"item": item, "level": level + 1, "cards_spent": cost, "cards_remaining": s.inventory[user][item]})
+}
+
+func (s *Server) equip(c *gin.Context) {
+	var in struct {
+		Item string `json:"item"`
+		Slot string `json:"slot"`
+	}
+	if c.ShouldBindJSON(&in) != nil {
+		writeError(c, 400, "item and slot are required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	if s.characters[user] == "" {
+		writeError(c, 409, "select a starter first")
+		return
+	}
+	if s.items[in.Item].Kind != "armour" || s.itemLevels[user][in.Item] < 1 {
+		writeError(c, 409, "armour card must be unlocked first")
+		return
+	}
+	if in.Slot != "head" && in.Slot != "body" && in.Slot != "legs" {
+		writeError(c, 400, "slot must be head, body or legs")
+		return
+	}
+	for slot, item := range s.equipment[user] {
+		if slot != in.Slot && item == in.Item {
+			writeError(c, 409, "armour is already equipped")
+			return
+		}
+	}
+	s.equipment[user][in.Slot] = in.Item
+	c.JSON(200, gin.H{"slot": in.Slot, "item": in.Item})
+}
+
+func (s *Server) equipMove(c *gin.Context) {
+	var in struct {
+		Item string `json:"item"`
+		Slot int    `json:"slot"`
+	}
+	if c.ShouldBindJSON(&in) != nil {
+		writeError(c, 400, "item and slot are required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	if s.characters[user] == "" {
+		writeError(c, 409, "select a starter first")
+		return
+	}
+	if s.items[in.Item].Kind != "move" || s.itemLevels[user][in.Item] < 1 {
+		writeError(c, 409, "move card must be unlocked first")
+		return
+	}
+	if in.Slot < 1 || in.Slot > 4 {
+		writeError(c, 400, "move slot must be between 1 and 4")
+		return
+	}
+	for slot, item := range s.moves[user] {
+		if slot != in.Slot && item == in.Item {
+			writeError(c, 409, "move is already equipped")
+			return
+		}
+	}
+	s.moves[user][in.Slot] = in.Item
+	c.JSON(200, gin.H{"slot": in.Slot, "item": in.Item})
+}
+
+func (s *Server) createBattle(c *gin.Context) {
+	var in struct {
+		OpponentID string `json:"opponent_id"`
+	}
+	if c.ShouldBindJSON(&in) != nil || in.OpponentID == "" {
+		writeError(c, 400, "opponent_id is required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	opponent := s.users[in.OpponentID]
+	if opponent == nil || opponent.ID == user {
+		writeError(c, 404, "opponent not found")
+		return
+	}
+	if !s.friends[user][opponent.ID] {
+		writeError(c, 403, "battles are limited to accepted friends")
+		return
+	}
+	if s.characters[user] == "" || s.characters[opponent.ID] == "" {
+		writeError(c, 409, "both players must select a starter")
+		return
+	}
+	b := &Battle{ID: id("battle"), PlayerOne: user, PlayerTwo: opponent.ID, Status: "pending", HP: map[string]int{}, Energy: map[string]int{}, Snapshots: map[string]CombatSnapshot{}}
+	s.battles[b.ID] = b
+	c.JSON(201, b)
+}
+func (s *Server) acceptBattle(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.battles[c.Param("id")]
+	user := uid(c)
+	if b == nil || b.PlayerTwo != user {
+		writeError(c, 404, "battle not found")
+		return
+	}
+	if b.Status != "pending" {
+		writeError(c, 409, "battle is not pending")
+		return
+	}
+	b.Snapshots = map[string]CombatSnapshot{b.PlayerOne: s.combatSnapshot(b.PlayerOne), b.PlayerTwo: s.combatSnapshot(b.PlayerTwo)}
+	b.HP = map[string]int{b.PlayerOne: b.Snapshots[b.PlayerOne].MaxHP, b.PlayerTwo: b.Snapshots[b.PlayerTwo].MaxHP}
+	b.Energy = map[string]int{b.PlayerOne: 5, b.PlayerTwo: 5}
+	b.Status = "active"
+	b.TurnDeadline = time.Now().Add(20 * time.Second)
+	c.JSON(200, b)
+}
+func (s *Server) combatSnapshot(user string) CombatSnapshot {
+	kind := s.characters[user]
+	stats := CombatSnapshot{MaxHP: 100, Attack: 15, Loadout: []string{}}
+	switch kind {
+	case "wolf":
+		stats.MaxHP = 90
+		stats.Attack = 22
+	case "bear":
+		stats.MaxHP = 120
+		stats.Attack = 15
+		stats.Defense = 3
+	case "fox":
+		stats.MaxHP = 100
+		stats.Attack = 18
+	}
+	level := levelForXP(s.characterXP[user])
+	stats.MaxHP += level * 5
+	stats.Attack += level * 2
+	for _, item := range s.equipment[user] {
+		definition := s.items[item]
+		stats.Defense += definition.Defense
+		stats.Loadout = append(stats.Loadout, item)
+	}
+	slots := make([]int, 0, len(s.moves[user]))
+	for slot := range s.moves[user] {
+		slots = append(slots, slot)
+	}
+	sort.Ints(slots)
+	for _, slot := range slots {
+		item := s.moves[user][slot]
+		stats.Loadout = append(stats.Loadout, item)
+		stats.Attack += s.items[item].Attack
+	}
+	sort.Strings(stats.Loadout)
+	return stats
+}
+func battleActor(b *Battle) string {
+	if b.Turn%2 == 0 {
+		return b.PlayerOne
+	}
+	return b.PlayerTwo
+}
+func (s *Server) finishBattle(b *Battle, winner, reason string) {
+	if b.Status == "complete" {
+		return
+	}
+	b.Status = "complete"
+	b.Winner = winner
+	b.EndReason = reason
+	b.TurnDeadline = time.Time{}
+	if winner != "" {
+		loser := b.PlayerOne
+		if winner == b.PlayerOne {
+			loser = b.PlayerTwo
+		}
+		s.users[winner].CombatRating += 25
+		if s.users[loser].CombatRating >= 15 {
+			s.users[loser].CombatRating -= 15
+		} else {
+			s.users[loser].CombatRating = 0
+		}
+	}
+}
+func (s *Server) resolveBattleTimeout(b *Battle) bool {
+	if b.Status != "active" || b.TurnDeadline.IsZero() || time.Now().Before(b.TurnDeadline) {
+		return false
+	}
+	loser := battleActor(b)
+	winner := b.PlayerOne
+	if winner == loser {
+		winner = b.PlayerTwo
+	}
+	s.finishBattle(b, winner, "timeout")
+	return true
+}
+func (s *Server) battleAction(c *gin.Context) {
+	var in struct {
+		Action string `json:"action"`
+	}
+	if c.ShouldBindJSON(&in) != nil {
+		writeError(c, 400, "action is required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.battles[c.Param("id")]
+	user := uid(c)
+	if b == nil || (b.PlayerOne != user && b.PlayerTwo != user) {
+		writeError(c, 404, "battle not found")
+		return
+	}
+	if b.Status != "active" {
+		writeError(c, 409, "battle is not active")
+		return
+	}
+	if s.resolveBattleTimeout(b) {
+		c.JSON(200, b)
+		return
+	}
+	expected := battleActor(b)
+	if expected != user {
+		writeError(c, 409, "wait for the other player")
+		return
+	}
+	key := c.GetHeader("Idempotency-Key")
+	if len(key) < 8 || len(key) > 128 {
+		writeError(c, 400, "Idempotency-Key of 8-128 characters is required")
+		return
+	}
+	if s.appliedKeys[user]["battle:"+key] {
+		writeError(c, 409, "request already applied")
+		return
+	}
+	damage := 0
+	cost := 0
+	switch in.Action {
+	case "strike":
+		damage = b.Snapshots[user].Attack
+	case "heavy":
+		damage = b.Snapshots[user].Attack + 15
+		cost = 2
+	case "guard":
+		b.Defending = user
+	default:
+		writeError(c, 400, "action must be strike, heavy or guard")
+		return
+	}
+	if b.Energy[user] < cost {
+		writeError(c, 409, "not enough energy")
+		return
+	}
+	target := b.PlayerOne
+	if user == b.PlayerOne {
+		target = b.PlayerTwo
+	}
+	if damage > 0 {
+		damage -= b.Snapshots[target].Defense
+		if damage < 1 {
+			damage = 1
+		}
+		if b.Defending == target {
+			damage = (damage + 1) / 2
+			b.Defending = ""
+		}
+		b.HP[target] -= damage
+		if b.HP[target] < 0 {
+			b.HP[target] = 0
+		}
+		if b.HP[target] == 0 {
+			s.finishBattle(b, user, "knockout")
+		}
+	}
+	b.Energy[user] -= cost
+	if b.Energy[user] < 5 {
+		b.Energy[user]++
+	}
+	b.Turn++
+	s.appliedKeys[user]["battle:"+key] = true
+	if b.Status == "active" {
+		b.TurnDeadline = time.Now().Add(20 * time.Second)
+	}
+	c.JSON(200, b)
+}
+func (s *Server) surrenderBattle(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.battles[c.Param("id")]
+	user := uid(c)
+	if b == nil || (b.PlayerOne != user && b.PlayerTwo != user) {
+		writeError(c, 404, "battle not found")
+		return
+	}
+	if b.Status == "pending" {
+		if b.PlayerOne != user {
+			writeError(c, 409, "only the challenger can cancel a pending battle")
+			return
+		}
+		b.Status = "cancelled"
+		b.EndReason = "cancelled"
+		c.JSON(200, b)
+		return
+	}
+	if b.Status != "active" {
+		c.JSON(200, b)
+		return
+	}
+	winner := b.PlayerOne
+	if winner == user {
+		winner = b.PlayerTwo
+	}
+	s.finishBattle(b, winner, "surrender")
+	c.JSON(200, b)
+}
+func (s *Server) getBattle(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.battles[c.Param("id")]
+	user := uid(c)
+	if b == nil || (b.PlayerOne != user && b.PlayerTwo != user) {
+		writeError(c, 404, "battle not found")
+		return
+	}
+	s.resolveBattleTimeout(b)
+	c.JSON(200, b)
+}

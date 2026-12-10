@@ -1,0 +1,309 @@
+package com.stride.rpg.tracking
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.stride.rpg.BuildConfig
+import com.stride.rpg.MainActivity
+import com.stride.rpg.R
+import com.stride.rpg.data.ActivityStore
+import com.stride.rpg.data.HttpStrideRepository
+import com.stride.rpg.data.SecureTokenStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Foreground GPS recorder. Samples are stored before upload and retained until the API acknowledges them. */
+class ActivityTrackingService : Service() {
+    private lateinit var store: ActivityStore
+    private lateinit var repository: HttpStrideRepository
+    private lateinit var tokenStore: SecureTokenStore
+    private lateinit var locationManager: LocationManager
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var loopJob: Job? = null
+    private var locationListener: LocationListener? = null
+    private var activityId: String? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        store = ActivityStore(applicationContext)
+        tokenStore = SecureTokenStore(applicationContext)
+        repository = HttpStrideRepository(BuildConfig.API_BASE_URL, tokenStore)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(NOTIFICATION_ID, notification("Restoring your activity…"))
+        val requestedId = intent?.getStringExtra(EXTRA_ACTIVITY_ID)
+        activityId = requestedId ?: store.latestUnfinished()?.id
+        val id = activityId
+        if (id == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        when (intent?.action) {
+            ACTION_PAUSE -> pauseCapture(id)
+            ACTION_RESUME -> resumeCapture(id)
+            ACTION_FINISH -> finishCapture(id)
+            ACTION_START -> {
+                if (store.get(id)?.status == "paused") resumeCapture(id) else beginLocationUpdates(id)
+            }
+            else -> {
+                val current = store.get(id)
+                if (current?.status == "active") beginLocationUpdates(id)
+            }
+        }
+        if (loopJob?.isActive != true) loopJob = serviceScope.launch { syncLoop(id) }
+        return START_STICKY
+    }
+
+    private fun pauseCapture(id: String) {
+        stopLocationUpdates()
+        store.setStatus(id, "pausing")
+        updateNotification("Saving the last points before pausing")
+    }
+
+    private fun resumeCapture(id: String) {
+        stopLocationUpdates()
+        store.setStatus(id, "resuming")
+        updateNotification("Resuming your trail…")
+    }
+
+    private fun finishCapture(id: String) {
+        stopLocationUpdates()
+        store.setStatus(id, "finishing")
+        updateNotification("Sending your saved trail points…")
+    }
+
+    @Suppress("MissingPermission")
+    private fun beginLocationUpdates(id: String) {
+        if (!hasLocationPermission()) {
+            serviceScope.launch(Dispatchers.IO) {
+                store.setError(id, "Location permission was removed. Grant it again to resume this activity.")
+                store.setStatus(id, "pausing")
+            }
+            updateNotification("Location permission needed to continue")
+            return
+        }
+        if (locationListener != null) return
+        val listener = LocationListener { location ->
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { store.recordLocation(id, location) }
+                    .onFailure { store.setError(id, "Could not save a location sample. Recording will retry.") }
+            }
+        }
+        locationListener = listener
+        try {
+            val provider = if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                LocationManager.GPS_PROVIDER
+            } else LocationManager.NETWORK_PROVIDER
+            if (!locationManager.isProviderEnabled(provider)) {
+                serviceScope.launch(Dispatchers.IO) {
+                    store.setError(id, "Location is turned off. Enable it to record this activity.")
+                    store.setStatus(id, "pausing")
+                }
+                locationListener = null
+                return
+            }
+            locationManager.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, 0f, listener, Looper.getMainLooper())
+            serviceScope.launch(Dispatchers.IO) { store.setError(id, null) }
+        } catch (_: SecurityException) {
+            serviceScope.launch(Dispatchers.IO) {
+                store.setError(id, "Location permission is required to record this activity.")
+                store.setStatus(id, "pausing")
+            }
+            locationListener = null
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun stopLocationUpdates() {
+        locationListener?.let { runCatching { locationManager.removeUpdates(it) } }
+        locationListener = null
+    }
+
+    private suspend fun syncLoop(id: String) {
+        var lastAttemptAt = 0L
+        while (serviceScope.isActive) {
+            val session = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() } ?: break
+            if (session.status == "active" && !hasLocationPermission()) pauseCapture(id)
+            else if (session.status == "active" && locationListener == null) beginLocationUpdates(id)
+            val pending = withContext(Dispatchers.IO) { runCatching { store.pending(id, MAX_BATCH) }.getOrDefault(emptyList()) }
+            val now = System.currentTimeMillis()
+            val shouldUpload = pending.isNotEmpty() && (pending.size >= BATCH_SIZE || now - lastAttemptAt >= UPLOAD_INTERVAL_MS || session.status in setOf("finishing", "pausing"))
+            if (shouldUpload) {
+                lastAttemptAt = now
+                uploadBatch(id, pending)
+            }
+
+            val afterUpload = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() } ?: break
+            val remaining = withContext(Dispatchers.IO) { runCatching { store.pending(id, 1) }.getOrDefault(emptyList()) }
+            if (afterUpload.status == "pausing" && remaining.isEmpty()) transitionPause(id)
+            if (afterUpload.status == "resuming") transitionResume(id)
+            if (afterUpload.status == "finishing" && remaining.isEmpty()) {
+                finishOnServer(id)
+                val finished = withContext(Dispatchers.IO) { runCatching { store.get(id)?.status == "finished" }.getOrDefault(false) }
+                if (finished) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return
+                }
+            }
+            delay(POLL_INTERVAL_MS)
+        }
+    }
+
+    private suspend fun transitionPause(id: String) {
+        val token = tokenStore.read() ?: run {
+            withContext(Dispatchers.IO) { store.setError(id, "Sign in again to pause and sync this activity.") }
+            return
+        }
+        try {
+            repository.pauseActivity(token, id)
+            withContext(Dispatchers.IO) { store.setStatus(id, "paused"); store.setError(id, null) }
+            updateNotification("Paused. Your saved points are safe.")
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Couldn't pause yet. Saved points are safe.") }
+        }
+    }
+
+    private suspend fun transitionResume(id: String) {
+        val token = tokenStore.read() ?: run {
+            withContext(Dispatchers.IO) { store.setError(id, "Sign in again to resume and sync this activity.") }
+            return
+        }
+        try {
+            repository.resumeActivity(token, id)
+            withContext(Dispatchers.IO) { store.setStatus(id, "active"); store.setError(id, null) }
+            beginLocationUpdates(id)
+            updateNotification("Recording your trail. Take your time.")
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Couldn't resume yet. Your saved points are safe.") }
+        }
+    }
+
+    private suspend fun uploadBatch(id: String, batch: List<com.stride.rpg.data.ActivitySample>) {
+        val token = tokenStore.read() ?: run {
+            withContext(Dispatchers.IO) { store.setError(id, "Sign in again to sync this activity. Saved points will be kept.") }
+            return
+        }
+        try {
+            val sync = repository.uploadSamples(token, id, batch)
+            withContext(Dispatchers.IO) {
+                store.acknowledge(id, sync.nextSequence, sync.verifiedDistanceM)
+                store.setError(id, null)
+            }
+            updateNotification("Trail saved · ${sync.verifiedDistanceM} m verified")
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            // A response can be lost after the server commits a batch. Ask its sequence cursor before retrying.
+            try {
+                val serverActivity = repository.activities(token).firstOrNull { it.id == id }
+                if (serverActivity != null && serverActivity.nextSequence > batch.first().sequence) {
+                    withContext(Dispatchers.IO) { store.reconcile(id, serverActivity.nextSequence, serverActivity.verifiedDistanceM) }
+                }
+            } catch (reconcileError: Exception) {
+                if (reconcileError is CancellationException) throw reconcileError
+            }
+            withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Network unavailable. Saved points will retry.") }
+            updateNotification("Offline · saved trail points will retry")
+        }
+    }
+
+    private suspend fun finishOnServer(id: String) {
+        val token = tokenStore.read() ?: run {
+            withContext(Dispatchers.IO) { store.setError(id, "Sign in again to finish syncing this activity.") }
+            return
+        }
+        try {
+            val result = repository.finishActivity(token, id)
+            withContext(Dispatchers.IO) { store.finish(id, result) }
+            updateNotification("Activity saved · +${result.xpAwarded} XP")
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Couldn't finish syncing. Will retry.") }
+            updateNotification("Waiting for a connection to finish syncing")
+        }
+    }
+
+    private fun notification(message: String): Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(R.drawable.ic_stat_stride)
+        .setContentTitle("Stride activity")
+        .setContentText(message)
+        .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setCategory(NotificationCompat.CATEGORY_SERVICE)
+        .build()
+
+    private fun updateNotification(message: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(message))
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Activity tracking", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Keeps an activity running while Stride records your route"
+                },
+            )
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        stopLocationUpdates()
+        serviceScope.coroutineContext[Job]?.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_START = "com.stride.rpg.tracking.START"
+        const val ACTION_PAUSE = "com.stride.rpg.tracking.PAUSE"
+        const val ACTION_RESUME = "com.stride.rpg.tracking.RESUME"
+        const val ACTION_FINISH = "com.stride.rpg.tracking.FINISH"
+        const val EXTRA_ACTIVITY_ID = "activity_id"
+        private const val CHANNEL_ID = "stride_activity"
+        private const val NOTIFICATION_ID = 4317
+        private const val LOCATION_INTERVAL_MS = 5_000L
+        private const val UPLOAD_INTERVAL_MS = 15_000L
+        private const val POLL_INTERVAL_MS = 5_000L
+        private const val BATCH_SIZE = 5
+        private const val MAX_BATCH = 100
+
+        fun command(context: Context, action: String, activityId: String? = null) {
+            val intent = Intent(context, ActivityTrackingService::class.java).setAction(action)
+            activityId?.let { intent.putExtra(EXTRA_ACTIVITY_ID, it) }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+}

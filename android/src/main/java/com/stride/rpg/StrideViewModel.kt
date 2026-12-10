@@ -1,0 +1,523 @@
+package com.stride.rpg
+
+import android.Manifest
+import android.app.Application
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.stride.rpg.data.ActivityStore
+import com.stride.rpg.data.ApiException
+import com.stride.rpg.data.StrideRepository
+import com.stride.rpg.model.InventoryEntry
+import com.stride.rpg.model.NearbySpawn
+import com.stride.rpg.model.BattleState
+import com.stride.rpg.model.FriendDirectory
+import com.stride.rpg.model.FriendProfile
+import com.stride.rpg.model.LeaderboardRow
+import com.stride.rpg.model.CharacterProfile
+import com.stride.rpg.model.UserProfile
+import com.stride.rpg.model.displayName
+import com.stride.rpg.tracking.ActivityTrackingService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class Destination { HOME, EXPLORE, COMPANION, BATTLE, SOCIAL }
+enum class ActivityMode(val apiValue: String) {
+    WALK("walking"), RUN("running"), CYCLE("cycling");
+    companion object {
+        fun fromApi(mode: String): ActivityMode = when (mode) {
+            "running" -> RUN
+            "cycling" -> CYCLE
+            else -> WALK
+        }
+    }
+}
+enum class AuthMode { LOGIN, REGISTER }
+
+data class StrideUiState(
+    val isLoading: Boolean = true,
+    val isAuthenticated: Boolean = false,
+    val authMode: AuthMode = AuthMode.LOGIN,
+    val usernameInput: String = "",
+    val passwordInput: String = "",
+    val errorMessage: String? = null,
+    val user: UserProfile? = null,
+    val character: CharacterProfile? = null,
+    val hasChosenStarter: Boolean = false,
+    val selectedStarter: String = "Moss",
+    val destination: Destination = Destination.HOME,
+    val activityMode: ActivityMode = ActivityMode.WALK,
+    val activityId: String? = null,
+    val activityActive: Boolean = false,
+    val activityPaused: Boolean = false,
+    val activityStarting: Boolean = false,
+    val resumeAfterPermission: Boolean = false,
+    val activityStatus: String? = null,
+    val localDistanceM: Int = 0,
+    val verifiedDistanceM: Int = 0,
+    val lastLatitude: Double? = null,
+    val lastLongitude: Double? = null,
+    val pendingSamples: Int = 0,
+    val activityError: String? = null,
+    val inventory: List<InventoryEntry> = emptyList(),
+    val inventoryLoading: Boolean = false,
+    val inventoryError: String? = null,
+    val inventoryBusyItem: String? = null,
+    val friendSearchQuery: String = "",
+    val friendSearchResults: List<FriendProfile> = emptyList(),
+    val friends: FriendDirectory = FriendDirectory(emptyList(), emptyList()),
+    val socialError: String? = null,
+    val leaderboard: List<LeaderboardRow> = emptyList(),
+    val leaderboardType: String = "fitness",
+    val battleIdInput: String = "",
+    val battle: BattleState? = null,
+    val battleError: String? = null,
+    val battleBusy: Boolean = false,
+    val nearbySpawns: List<NearbySpawn> = emptyList(),
+    val claimCandidate: NearbySpawn? = null,
+    val toastMessage: String? = null,
+)
+
+/** Backend-backed auth/profile state plus local presentation state for preview-only screens. */
+class StrideViewModel(private val repository: StrideRepository, application: Application) : AndroidViewModel(application) {
+    private val mutableState = MutableStateFlow(StrideUiState())
+    private val activityStore = ActivityStore(application)
+    private val actionPreferences = application.getSharedPreferences("stride_pending_actions", Application.MODE_PRIVATE)
+    private var friendSearchJob: Job? = null
+    private var lastNearbyRefreshAt = 0L
+    val state: StateFlow<StrideUiState> = mutableState.asStateFlow()
+
+    init { restoreSession() }
+
+    private fun restoreSession() = viewModelScope.launch {
+        val token = runCatching { repository.restoreToken() }.getOrNull()
+        if (token == null) {
+            mutableState.update { it.copy(isLoading = false) }
+            return@launch
+        }
+        runCatching { loadAccount(token) }.onFailure { error ->
+            if ((error as? ApiException)?.statusCode == 401) repository.clearToken()
+            mutableState.update { it.copy(isLoading = false, isAuthenticated = false, user = null, character = null, errorMessage = error.userMessage()) }
+        }
+    }
+
+    fun setAuthMode(mode: AuthMode) = mutableState.update { it.copy(authMode = mode, errorMessage = null) }
+    fun setUsername(value: String) = mutableState.update { it.copy(usernameInput = value.take(24), errorMessage = null) }
+    fun setPassword(value: String) = mutableState.update { it.copy(passwordInput = value.take(72), errorMessage = null) }
+    fun clearError() = mutableState.update { it.copy(errorMessage = null) }
+
+    fun submitAuth() = viewModelScope.launch {
+        val current = mutableState.value
+        val username = current.usernameInput.trim()
+        if (!username.matches(Regex("[A-Za-z0-9_]{3,24}"))) {
+            mutableState.update { it.copy(errorMessage = "Use 3–24 letters, numbers, or underscores for your username.") }
+            return@launch
+        }
+        if (current.passwordInput.length !in 10..72) {
+            mutableState.update { it.copy(errorMessage = "Your password needs 10–72 characters.") }
+            return@launch
+        }
+        mutableState.update { it.copy(isLoading = true, errorMessage = null) }
+        runCatching {
+            val session = repository.authenticate(username, current.passwordInput, current.authMode == AuthMode.REGISTER)
+            repository.saveToken(session.token)
+            loadAccount(session.token)
+        }.onFailure { error ->
+            mutableState.update { it.copy(isLoading = false, isAuthenticated = false, errorMessage = error.userMessage()) }
+        }
+    }
+
+    private suspend fun loadAccount(token: String) {
+        val user = repository.currentUser(token)
+        val character = repository.currentCharacter(token)
+        mutableState.update {
+            it.copy(
+                isLoading = false,
+                isAuthenticated = true,
+                passwordInput = "",
+                user = user,
+                character = character,
+                hasChosenStarter = character.type != null,
+                selectedStarter = character.displayName(),
+                errorMessage = null,
+            )
+        }
+        refreshInventory(token)
+        refreshSocial(token)
+        restoreBattle(token)
+        restoreLocalActivity()
+    }
+
+    fun chooseStarter(name: String) = viewModelScope.launch {
+        val type = when (name) { "Moss" -> "fox"; "Bramble" -> "bear"; "Pip" -> "wolf"; else -> return@launch }
+        val token = repository.restoreToken()
+        if (token == null) {
+            mutableState.update { it.copy(isAuthenticated = false, isLoading = false, errorMessage = "Please sign in again to choose a trail pal.") }
+            return@launch
+        }
+        mutableState.update { it.copy(isLoading = true, errorMessage = null) }
+        runCatching { repository.chooseStarter(token, type) }
+            .onSuccess { character ->
+                mutableState.update {
+                    it.copy(isLoading = false, character = character, hasChosenStarter = true, selectedStarter = character.displayName(), toastMessage = "${character.displayName()} is ready for the trail!")
+                }
+            }
+            .onFailure { error ->
+                if ((error as? ApiException)?.statusCode == 401) repository.clearToken()
+                mutableState.update {
+                    it.copy(
+                        isLoading = false,
+                        isAuthenticated = if ((error as? ApiException)?.statusCode == 401) false else it.isAuthenticated,
+                        user = if ((error as? ApiException)?.statusCode == 401) null else it.user,
+                        errorMessage = error.userMessage(),
+                    )
+                }
+            }
+    }
+
+    fun navigate(destination: Destination) = mutableState.update { it.copy(destination = destination, toastMessage = null) }
+    fun selectMode(mode: ActivityMode) = mutableState.update { it.copy(activityMode = mode) }
+    fun startActivity() = viewModelScope.launch {
+        if (!hasLocationPermission()) {
+            mutableState.update { it.copy(activityError = "Allow location access before starting an activity.") }
+            return@launch
+        }
+        val token = repository.restoreToken()
+        if (token == null) {
+            mutableState.update { it.copy(isAuthenticated = false, user = null, activityError = "Please sign in again to start an activity.") }
+            return@launch
+        }
+        mutableState.update { it.copy(activityStarting = true, activityError = null) }
+        try {
+            val record = repository.startActivity(token, mutableState.value.activityMode.apiValue)
+            withContext(Dispatchers.IO) { activityStore.create(record) }
+            mutableState.update {
+                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", toastMessage = "Activity started · move at your own pace")
+            }
+            try {
+                ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_START, record.id)
+            } catch (error: Exception) {
+                withContext(Dispatchers.IO) { activityStore.setStatus(record.id, "paused") }
+                mutableState.update { it.copy(activityActive = true, activityPaused = true, activityStatus = "paused", activityError = error.userMessage()) }
+            }
+            monitorActivity(record.id)
+        } catch (error: Exception) {
+            mutableState.update { it.copy(activityStarting = false, activityError = error.userMessage()) }
+        }
+    }
+
+    fun pauseActivity() {
+        val id = mutableState.value.activityId ?: return
+        ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_PAUSE, id)
+        mutableState.update { it.copy(activityPaused = true, activityStatus = "pausing", toastMessage = "Paused. Take your time.") }
+    }
+
+    fun resumeActivity() {
+        val id = mutableState.value.activityId ?: return
+        ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_RESUME, id)
+        mutableState.update { it.copy(activityActive = true, activityPaused = false, activityStatus = "resuming", toastMessage = "Back on the trail") }
+    }
+
+    fun finishActivity() {
+        val id = mutableState.value.activityId ?: return
+        ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_FINISH, id)
+        mutableState.update { it.copy(activityStatus = "finishing", activityError = null, toastMessage = "Saving your activity…") }
+    }
+
+    fun clearActivityError() = mutableState.update { it.copy(activityError = null) }
+
+    fun setActivityPermissionError(message: String) = mutableState.update { it.copy(activityError = message) }
+
+    fun markResumeAfterPermission() = mutableState.update { it.copy(resumeAfterPermission = true) }
+
+    fun continueAfterPermission() {
+        val resume = mutableState.value.resumeAfterPermission
+        mutableState.update { it.copy(resumeAfterPermission = false) }
+        if (resume) resumeActivity() else startActivity()
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(getApplication(), Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(getApplication(), Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun restoreLocalActivity() = viewModelScope.launch {
+        val session = withContext(Dispatchers.IO) { activityStore.latestUnfinished() } ?: return@launch
+        mutableState.update { it.withActivity(session) }
+        val action = when (session.status) {
+            "active" -> ActivityTrackingService.ACTION_START
+            "pausing" -> ActivityTrackingService.ACTION_PAUSE
+            "resuming" -> ActivityTrackingService.ACTION_RESUME
+            "finishing" -> ActivityTrackingService.ACTION_FINISH
+            else -> null
+        }
+        action?.let { ActivityTrackingService.command(getApplication(), it, session.id) }
+        monitorActivity(session.id)
+    }
+
+    private fun monitorActivity(id: String) = viewModelScope.launch {
+        while (true) {
+            val session = withContext(Dispatchers.IO) { activityStore.get(id) } ?: return@launch
+            mutableState.update { current ->
+                val updatedUser = if (session.userXp != null && session.userLevel != null && current.user != null) {
+                    current.user.copy(xp = session.userXp, level = session.userLevel)
+                } else current.user
+                current.withActivity(session).copy(
+                    user = updatedUser,
+                    toastMessage = if (session.status == "finished" && current.activityStatus != "finished") "Activity saved · +${session.xpAwarded} XP" else current.toastMessage,
+                )
+            }
+            if (session.status == "active" && session.lastLatitude != null && session.lastLongitude != null &&
+                System.currentTimeMillis() - lastNearbyRefreshAt >= 20_000L) {
+                val token = repository.restoreToken()
+                if (token != null) {
+                    lastNearbyRefreshAt = System.currentTimeMillis()
+                    runCatching { repository.nearbySpawns(token, session.lastLatitude, session.lastLongitude) }
+                        .onSuccess { spawns -> mutableState.update { it.copy(nearbySpawns = spawns) } }
+                }
+            }
+            if (session.status == "finished") return@launch
+            delay(1_500)
+        }
+    }
+
+    private fun StrideUiState.withActivity(session: com.stride.rpg.data.LocalActivity) = copy(
+        activityId = session.id,
+        activityMode = ActivityMode.fromApi(session.mode),
+        activityStatus = session.status,
+        activityActive = session.status in setOf("active", "paused", "pausing", "resuming", "finishing"),
+        activityPaused = session.status in setOf("paused", "pausing"),
+        localDistanceM = session.localDistanceM,
+        verifiedDistanceM = session.verifiedDistanceM,
+        lastLatitude = session.lastLatitude,
+        lastLongitude = session.lastLongitude,
+        pendingSamples = session.pendingSamples,
+        activityError = session.lastError,
+    )
+
+    private suspend fun refreshInventory(token: String) {
+        mutableState.update { it.copy(inventoryLoading = true, inventoryError = null) }
+        runCatching { repository.inventory(token) }
+            .onSuccess { items -> mutableState.update { it.copy(inventory = items, inventoryLoading = false) } }
+            .onFailure { error -> mutableState.update { it.copy(inventoryLoading = false, inventoryError = error.userMessage()) } }
+    }
+
+    fun refreshInventory() = viewModelScope.launch {
+        repository.restoreToken()?.let { refreshInventory(it) }
+    }
+
+    fun feed(item: String) = runInventoryAction("feed:$item", item) { token, key -> repository.feed(token, item, key) }
+    fun upgrade(item: String) = runInventoryAction("upgrade:$item", item) { token, key -> repository.upgrade(token, item, key) }
+    fun equip(item: String, slot: String) = runInventoryChange(item) { token -> repository.equip(token, item, slot) }
+    fun equipMove(item: String, slot: Int) = runInventoryChange(item) { token -> repository.equipMove(token, item, slot) }
+
+    private fun runInventoryAction(
+        operation: String,
+        item: String,
+        action: suspend (String, String) -> Unit,
+    ) = viewModelScope.launch {
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryError = "Please sign in again.") }
+        val key = actionPreferences.getString(operation, null) ?: UUID.randomUUID().toString().also {
+            actionPreferences.edit().putString(operation, it).apply()
+        }
+        mutableState.update { it.copy(inventoryError = null, inventoryBusyItem = item) }
+        try {
+            action(token, key)
+            actionPreferences.edit().remove(operation).apply()
+            refreshInventory(token)
+            val character = repository.currentCharacter(token)
+            mutableState.update { it.copy(character = character, toastMessage = if (operation.startsWith("feed:")) "$item shared · buddy XP updated" else "$item upgraded") }
+        } catch (error: Exception) {
+            if ((error as? ApiException)?.message?.contains("already applied", ignoreCase = true) == true) {
+                actionPreferences.edit().remove(operation).apply()
+                refreshInventory(token)
+                mutableState.update { it.copy(toastMessage = "That action was already saved. Pack refreshed.") }
+            } else mutableState.update { it.copy(inventoryError = error.userMessage()) }
+        } finally {
+            mutableState.update { it.copy(inventoryBusyItem = null) }
+        }
+    }
+
+    private fun runInventoryChange(item: String, action: suspend (String) -> Unit) = viewModelScope.launch {
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryError = "Please sign in again.") }
+        mutableState.update { it.copy(inventoryBusyItem = item, inventoryError = null) }
+        try {
+            action(token)
+            refreshInventory(token)
+            val character = repository.currentCharacter(token)
+            mutableState.update { it.copy(character = character, inventoryError = null, toastMessage = "$item updated") }
+        } catch (error: Exception) {
+            mutableState.update { it.copy(inventoryError = error.userMessage()) }
+        } finally {
+            mutableState.update { it.copy(inventoryBusyItem = null) }
+        }
+    }
+
+    fun requestSpawnClaim(spawn: NearbySpawn) = mutableState.update { it.copy(claimCandidate = spawn) }
+    fun cancelSpawnClaim() = mutableState.update { it.copy(claimCandidate = null) }
+
+    fun confirmSpawnClaim() = viewModelScope.launch {
+        val spawn = mutableState.value.claimCandidate ?: return@launch
+        val activityId = mutableState.value.activityId ?: return@launch
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(activityError = "Please sign in again to claim a find.", claimCandidate = null) }
+        mutableState.update { it.copy(claimCandidate = null, activityError = null) }
+        try {
+            repository.claimSpawn(token, spawn.id, activityId)
+            refreshInventory(token)
+            val current = mutableState.value
+            if (current.lastLatitude != null && current.lastLongitude != null) {
+                val spawns = repository.nearbySpawns(token, current.lastLatitude, current.lastLongitude)
+                mutableState.update { it.copy(nearbySpawns = spawns, toastMessage = "${spawn.item} added to your pack") }
+            }
+        } catch (error: Exception) {
+            mutableState.update { it.copy(activityError = error.userMessage()) }
+        }
+    }
+
+    private suspend fun refreshSocial(token: String) {
+        runCatching {
+            val friends = repository.friends(token)
+            val board = repository.leaderboard(token, mutableState.value.leaderboardType)
+            friends to board
+        }.onSuccess { (friends, board) -> mutableState.update { it.copy(friends = friends, leaderboard = board, socialError = null) } }
+            .onFailure { error -> mutableState.update { it.copy(socialError = error.userMessage()) } }
+    }
+
+    fun refreshSocial() = viewModelScope.launch { repository.restoreToken()?.let { refreshSocial(it) } }
+    fun setFriendSearchQuery(query: String) {
+        mutableState.update { it.copy(friendSearchQuery = query, socialError = null) }
+        friendSearchJob?.cancel()
+        val queryValue = query.trim()
+        if (queryValue.length < 2) {
+            mutableState.update { it.copy(friendSearchResults = emptyList()) }
+            return
+        }
+        friendSearchJob = viewModelScope.launch {
+            delay(300)
+            val token = repository.restoreToken() ?: return@launch
+            runCatching { repository.searchUsers(token, queryValue) }
+                .onSuccess { results -> mutableState.update { it.copy(friendSearchResults = results, socialError = null) } }
+                .onFailure { error -> mutableState.update { it.copy(socialError = error.userMessage()) } }
+        }
+    }
+
+    fun requestFriend(userId: String) = socialMutation { token -> repository.requestFriend(token, userId) }
+    fun acceptFriend(userId: String) = socialMutation { token -> repository.acceptFriend(token, userId) }
+    fun rejectFriend(userId: String) = socialMutation { token -> repository.rejectFriend(token, userId) }
+
+    private fun socialMutation(action: suspend (String) -> Unit) = viewModelScope.launch {
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(socialError = "Please sign in again.") }
+        try {
+            action(token)
+            refreshSocial(token)
+            mutableState.update { it.copy(socialError = null, toastMessage = "Crew updated") }
+        } catch (error: Exception) {
+            mutableState.update { it.copy(socialError = error.userMessage()) }
+        }
+    }
+
+    fun setLeaderboardType(type: String) = viewModelScope.launch {
+        mutableState.update { it.copy(leaderboardType = type) }
+        val token = repository.restoreToken() ?: return@launch
+        runCatching { repository.leaderboard(token, type) }
+            .onSuccess { rows -> mutableState.update { it.copy(leaderboard = rows) } }
+            .onFailure { error -> mutableState.update { it.copy(socialError = error.userMessage()) } }
+    }
+
+    fun setBattleIdInput(value: String) = mutableState.update { it.copy(battleIdInput = value.trim().take(100), battleError = null) }
+
+    fun createBattle(opponentId: String) = viewModelScope.launch {
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        mutableState.update { it.copy(battleBusy = true, battleError = null) }
+        runCatching { repository.createBattle(token, opponentId) }
+            .onSuccess { battle ->
+                actionPreferences.edit().putString(ACTIVE_BATTLE, battle.id).apply()
+                mutableState.update { it.copy(battle = battle, battleIdInput = battle.id, battleBusy = false, destination = Destination.BATTLE, toastMessage = "Challenge sent · share the battle code") }
+                monitorBattle(battle.id)
+            }
+            .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
+    }
+
+    fun loadBattle() = viewModelScope.launch {
+        val id = mutableState.value.battleIdInput.trim()
+        if (id.isBlank()) return@launch mutableState.update { it.copy(battleError = "Enter the battle code your friend shared.") }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        mutableState.update { it.copy(battleBusy = true, battleError = null) }
+        runCatching { repository.getBattle(token, id) }
+            .onSuccess { battle ->
+                actionPreferences.edit().putString(ACTIVE_BATTLE, battle.id).apply()
+                mutableState.update { it.copy(battle = battle, battleBusy = false, battleError = null) }
+                monitorBattle(battle.id)
+            }
+            .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
+    }
+
+    fun acceptBattle() = viewModelScope.launch {
+        val id = mutableState.value.battle?.id ?: mutableState.value.battleIdInput
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        mutableState.update { it.copy(battleBusy = true, battleError = null) }
+        runCatching { repository.acceptBattle(token, id) }
+            .onSuccess { battle ->
+                mutableState.update { it.copy(battle = battle, battleBusy = false, battleError = null) }
+                monitorBattle(battle.id)
+            }
+            .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
+    }
+
+    fun submitBattleAction(action: String) = viewModelScope.launch {
+        val current = mutableState.value.battle ?: return@launch
+        val userId = mutableState.value.user?.id ?: return@launch
+        val expected = if (current.turn % 2 == 0) current.playerOneId else current.playerTwoId
+        if (expected != userId) return@launch mutableState.update { it.copy(battleError = "Waiting for your friend's turn.") }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        val actionKey = "battle:${current.id}:${current.turn}"
+        val key = actionPreferences.getString(actionKey, null) ?: UUID.randomUUID().toString().also { actionPreferences.edit().putString(actionKey, it).apply() }
+        mutableState.update { it.copy(battleBusy = true, battleError = null) }
+        try {
+            val battle = repository.battleAction(token, current.id, action, key)
+            actionPreferences.edit().remove(actionKey).apply()
+            mutableState.update { it.copy(battle = battle, battleBusy = false) }
+        } catch (error: Exception) {
+            val latest = runCatching { repository.getBattle(token, current.id) }.getOrNull()
+            if (latest != null && latest.turn > current.turn) actionPreferences.edit().remove(actionKey).apply()
+            mutableState.update { it.copy(battle = latest ?: it.battle, battleBusy = false, battleError = if ((latest?.turn ?: current.turn) > current.turn) null else error.userMessage()) }
+        }
+    }
+
+    private suspend fun restoreBattle(token: String) {
+        val id = actionPreferences.getString(ACTIVE_BATTLE, null) ?: return
+        runCatching { repository.getBattle(token, id) }
+            .onSuccess { battle -> mutableState.update { it.copy(battle = battle, battleIdInput = id) }; monitorBattle(id) }
+    }
+
+    private fun monitorBattle(id: String) = viewModelScope.launch {
+        while (isActive) {
+            delay(4_000)
+            if (mutableState.value.battle?.id != id || mutableState.value.battle?.status !in setOf("active", "pending")) return@launch
+            val token = repository.restoreToken() ?: return@launch
+            runCatching { repository.getBattle(token, id) }
+                .onSuccess { battle -> mutableState.update { it.copy(battle = battle) } }
+        }
+    }
+
+    private companion object { const val ACTIVE_BATTLE = "active_battle_id" }
+
+    
+
+    fun openInventory() = mutableState.update { it.copy(destination = Destination.COMPANION, toastMessage = "Your pack is waiting below") }
+    fun acknowledgeMessage() = mutableState.update { it.copy(toastMessage = null) }
+
+    private fun Throwable.userMessage(): String = when (this) {
+        is ApiException -> message ?: "The request could not be completed."
+        else -> "We couldn't reach the trail server. Check your connection and try again."
+    }
+}
