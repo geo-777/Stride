@@ -222,3 +222,19 @@ func TestLevelCurve(t *testing.T) {
 		}
 	}
 }
+
+func TestDistanceXPRemaindersAccumulateWithoutLoss(t *testing.T) {
+	userXP, userRemainder := 0, 0
+	characterXP, characterRemainder := 0, 0
+	for range 2 {
+		earned, remainder := awardXP(500, 100, userRemainder)
+		userXP += earned
+		userRemainder = remainder
+		charEarned, charRemainder := awardXP(500, 50, characterRemainder)
+		characterXP += charEarned
+		characterRemainder = charRemainder
+	}
+	if userXP != 100 || userRemainder != 0 || characterXP != 50 || characterRemainder != 0 {
+		t.Fatalf("XP remainder accounting lost distance rewards: user=%d/%d character=%d/%d", userXP, userRemainder, characterXP, characterRemainder)
+	}
+}

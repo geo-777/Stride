@@ -39,27 +39,29 @@ type persistedBattle struct {
 	Defending string `json:"defending"`
 }
 type persistedState struct {
-	Users          map[string]persistedUser     `json:"users"`
-	ByName         map[string]string            `json:"by_name"`
-	Activities     map[string]persistedActivity `json:"activities"`
-	Characters     map[string]string            `json:"characters"`
-	CharacterXP    map[string]int               `json:"character_xp"`
-	Spawns         map[string]persistedSpawn    `json:"spawns"`
-	Inventory      map[string]map[string]int    `json:"inventory"`
-	Claims         map[string]map[string]bool   `json:"claims"`
-	ItemLevels     map[string]map[string]int    `json:"item_levels"`
-	Equipment      map[string]map[string]string `json:"equipment"`
-	Moves          map[string]map[int]string    `json:"moves"`
-	Battles        map[string]persistedBattle   `json:"battles"`
-	AppliedKeys    map[string]map[string]bool   `json:"applied_keys"`
-	Friends        map[string]map[string]bool   `json:"friends"`
-	FriendRequests map[string]map[string]bool   `json:"friend_requests"`
+	Users                map[string]persistedUser     `json:"users"`
+	ByName               map[string]string            `json:"by_name"`
+	Activities           map[string]persistedActivity `json:"activities"`
+	Characters           map[string]string            `json:"characters"`
+	CharacterXP          map[string]int               `json:"character_xp"`
+	UserXPRemainder      map[string]int               `json:"user_xp_remainder"`
+	CharacterXPRemainder map[string]int               `json:"character_xp_remainder"`
+	Spawns               map[string]persistedSpawn    `json:"spawns"`
+	Inventory            map[string]map[string]int    `json:"inventory"`
+	Claims               map[string]map[string]bool   `json:"claims"`
+	ItemLevels           map[string]map[string]int    `json:"item_levels"`
+	Equipment            map[string]map[string]string `json:"equipment"`
+	Moves                map[string]map[int]string    `json:"moves"`
+	Battles              map[string]persistedBattle   `json:"battles"`
+	AppliedKeys          map[string]map[string]bool   `json:"applied_keys"`
+	Friends              map[string]map[string]bool   `json:"friends"`
+	FriendRequests       map[string]map[string]bool   `json:"friend_requests"`
 }
 
 func (s *Server) snapshot() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := persistedState{Users: map[string]persistedUser{}, ByName: s.byName, Activities: map[string]persistedActivity{}, Characters: s.characters, CharacterXP: s.characterXP, Spawns: map[string]persistedSpawn{}, Inventory: s.inventory, Claims: s.claims, ItemLevels: s.itemLevels, Equipment: s.equipment, Moves: s.moves, Battles: map[string]persistedBattle{}, AppliedKeys: s.appliedKeys, Friends: s.friends, FriendRequests: s.friendRequests}
+	state := persistedState{Users: map[string]persistedUser{}, ByName: s.byName, Activities: map[string]persistedActivity{}, Characters: s.characters, CharacterXP: s.characterXP, UserXPRemainder: s.userXPRemainder, CharacterXPRemainder: s.characterXPRemainder, Spawns: map[string]persistedSpawn{}, Inventory: s.inventory, Claims: s.claims, ItemLevels: s.itemLevels, Equipment: s.equipment, Moves: s.moves, Battles: map[string]persistedBattle{}, AppliedKeys: s.appliedKeys, Friends: s.friends, FriendRequests: s.friendRequests}
 	for id, user := range s.users {
 		state.Users[id] = persistedUser{User: user.User, PasswordHash: user.passwordHash, CombatRating: user.CombatRating}
 	}
@@ -100,6 +102,12 @@ func (s *Server) restore(payload []byte) error {
 	}
 	if state.CharacterXP == nil {
 		state.CharacterXP = map[string]int{}
+	}
+	if state.UserXPRemainder == nil {
+		state.UserXPRemainder = map[string]int{}
+	}
+	if state.CharacterXPRemainder == nil {
+		state.CharacterXPRemainder = map[string]int{}
 	}
 	if state.Spawns == nil {
 		state.Spawns = map[string]persistedSpawn{}
@@ -155,6 +163,8 @@ func (s *Server) restore(payload []byte) error {
 	}
 	s.characters = state.Characters
 	s.characterXP = state.CharacterXP
+	s.userXPRemainder = state.UserXPRemainder
+	s.characterXPRemainder = state.CharacterXPRemainder
 	s.spawns = map[string]*Spawn{}
 	for id, saved := range state.Spawns {
 		spawn := saved.Record

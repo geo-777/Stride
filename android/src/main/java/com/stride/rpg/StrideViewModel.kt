@@ -15,6 +15,7 @@ import com.stride.rpg.model.BattleState
 import com.stride.rpg.model.FriendDirectory
 import com.stride.rpg.model.FriendProfile
 import com.stride.rpg.model.LeaderboardRow
+import com.stride.rpg.model.StarterType
 import com.stride.rpg.model.CharacterProfile
 import com.stride.rpg.model.UserProfile
 import com.stride.rpg.model.displayName
@@ -54,6 +55,9 @@ data class StrideUiState(
     val user: UserProfile? = null,
     val character: CharacterProfile? = null,
     val hasChosenStarter: Boolean = false,
+    val starterTypes: List<StarterType> = emptyList(),
+    val starterTypesLoading: Boolean = false,
+    val starterTypesError: String? = null,
     val selectedStarter: String = "Moss",
     val destination: Destination = Destination.HOME,
     val activityMode: ActivityMode = ActivityMode.WALK,
@@ -83,6 +87,7 @@ data class StrideUiState(
     val battle: BattleState? = null,
     val battleError: String? = null,
     val battleBusy: Boolean = false,
+    val confirmSurrender: Boolean = false,
     val nearbySpawns: List<NearbySpawn> = emptyList(),
     val claimCandidate: NearbySpawn? = null,
     val toastMessage: String? = null,
@@ -153,13 +158,14 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             )
         }
         refreshInventory(token)
+        refreshStarterTypes(token)
         refreshSocial(token)
         restoreBattle(token)
         restoreLocalActivity()
     }
 
     fun chooseStarter(name: String) = viewModelScope.launch {
-        val type = when (name) { "Moss" -> "fox"; "Bramble" -> "bear"; "Pip" -> "wolf"; else -> return@launch }
+        val type = name
         val token = repository.restoreToken()
         if (token == null) {
             mutableState.update { it.copy(isAuthenticated = false, isLoading = false, errorMessage = "Please sign in again to choose a trail pal.") }
@@ -183,6 +189,17 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                     )
                 }
             }
+    }
+
+    private suspend fun refreshStarterTypes(token: String) {
+        mutableState.update { it.copy(starterTypesLoading = true, starterTypesError = null) }
+        runCatching { repository.starterTypes(token) }
+            .onSuccess { types -> mutableState.update { it.copy(starterTypes = types, starterTypesLoading = false) } }
+            .onFailure { error -> mutableState.update { it.copy(starterTypesLoading = false, starterTypesError = error.userMessage()) } }
+    }
+
+    fun refreshStarterTypes() = viewModelScope.launch {
+        repository.restoreToken()?.let { refreshStarterTypes(it) }
     }
 
     fun navigate(destination: Destination) = mutableState.update { it.copy(destination = destination, toastMessage = null) }
@@ -326,19 +343,17 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         action: suspend (String, String) -> Unit,
     ) = viewModelScope.launch {
         val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryError = "Please sign in again.") }
-        val key = actionPreferences.getString(operation, null) ?: UUID.randomUUID().toString().also {
-            actionPreferences.edit().putString(operation, it).apply()
-        }
         mutableState.update { it.copy(inventoryError = null, inventoryBusyItem = item) }
         try {
+            val key = actionKey(operation)
             action(token, key)
-            actionPreferences.edit().remove(operation).apply()
+            clearActionKey(operation)
             refreshInventory(token)
-            val character = repository.currentCharacter(token)
-            mutableState.update { it.copy(character = character, toastMessage = if (operation.startsWith("feed:")) "$item shared · buddy XP updated" else "$item upgraded") }
+            val character = runCatching { repository.currentCharacter(token) }.getOrNull()
+            mutableState.update { current -> current.copy(character = character ?: current.character, toastMessage = if (operation.startsWith("feed:")) "$item shared · buddy XP updated" else "$item upgraded") }
         } catch (error: Exception) {
             if ((error as? ApiException)?.message?.contains("already applied", ignoreCase = true) == true) {
-                actionPreferences.edit().remove(operation).apply()
+                clearActionKey(operation)
                 refreshInventory(token)
                 mutableState.update { it.copy(toastMessage = "That action was already saved. Pack refreshed.") }
             } else mutableState.update { it.copy(inventoryError = error.userMessage()) }
@@ -473,22 +488,34 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
     }
 
+    fun requestSurrender() = mutableState.update { it.copy(confirmSurrender = true) }
+    fun cancelSurrender() = mutableState.update { it.copy(confirmSurrender = false) }
+
+    fun surrenderBattle() = viewModelScope.launch {
+        val battle = mutableState.value.battle ?: return@launch
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.", confirmSurrender = false) }
+        mutableState.update { it.copy(battleBusy = true, battleError = null, confirmSurrender = false) }
+        runCatching { repository.surrenderBattle(token, battle.id) }
+            .onSuccess { result -> mutableState.update { it.copy(battle = result, battleBusy = false) } }
+            .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
+    }
+
     fun submitBattleAction(action: String) = viewModelScope.launch {
         val current = mutableState.value.battle ?: return@launch
         val userId = mutableState.value.user?.id ?: return@launch
         val expected = if (current.turn % 2 == 0) current.playerOneId else current.playerTwoId
         if (expected != userId) return@launch mutableState.update { it.copy(battleError = "Waiting for your friend's turn.") }
         val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
-        val actionKey = "battle:${current.id}:${current.turn}"
-        val key = actionPreferences.getString(actionKey, null) ?: UUID.randomUUID().toString().also { actionPreferences.edit().putString(actionKey, it).apply() }
+        val operationKey = "battle:${current.id}:${current.turn}"
+        val key = actionKey(operationKey)
         mutableState.update { it.copy(battleBusy = true, battleError = null) }
         try {
             val battle = repository.battleAction(token, current.id, action, key)
-            actionPreferences.edit().remove(actionKey).apply()
+            clearActionKey(operationKey)
             mutableState.update { it.copy(battle = battle, battleBusy = false) }
         } catch (error: Exception) {
             val latest = runCatching { repository.getBattle(token, current.id) }.getOrNull()
-            if (latest != null && latest.turn > current.turn) actionPreferences.edit().remove(actionKey).apply()
+            if (latest != null && latest.turn > current.turn) clearActionKey(operationKey)
             mutableState.update { it.copy(battle = latest ?: it.battle, battleBusy = false, battleError = if ((latest?.turn ?: current.turn) > current.turn) null else error.userMessage()) }
         }
     }
@@ -510,6 +537,16 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     }
 
     private companion object { const val ACTIVE_BATTLE = "active_battle_id" }
+
+    private suspend fun actionKey(operation: String): String = withContext(Dispatchers.IO) {
+        actionPreferences.getString(operation, null) ?: UUID.randomUUID().toString().also {
+            check(actionPreferences.edit().putString(operation, it).commit()) { "Could not persist action retry key" }
+        }
+    }
+
+    private suspend fun clearActionKey(operation: String) = withContext(Dispatchers.IO) {
+        actionPreferences.edit().remove(operation).commit()
+    }
 
     
 

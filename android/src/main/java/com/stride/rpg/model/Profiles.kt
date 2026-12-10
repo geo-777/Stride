@@ -8,6 +8,7 @@ data class CharacterProfile(
     val equipment: Map<String, String> = emptyMap(),
     val moves: Map<Int, String> = emptyMap(),
 )
+data class StarterType(val id: String, val characterClass: String)
 
 data class InventoryEntry(val item: String, val quantity: Int, val level: Int, val type: String)
 data class NearbySpawn(
@@ -32,20 +33,9 @@ data class BattleState(
     val hp: Map<String, Int>,
     val energy: Map<String, Int>,
     val winnerId: String?,
+    val snapshots: Map<String, BattleSnapshot> = emptyMap(),
 )
-data class FriendProfile(val id: String, val username: String, val level: Int)
-data class FriendDirectory(val friends: List<FriendProfile>, val pendingReceived: List<FriendProfile>)
-data class LeaderboardRow(val id: String, val username: String, val level: Int, val rank: Int, val score: Int)
-data class BattleState(
-    val id: String,
-    val playerOneId: String,
-    val playerTwoId: String,
-    val status: String,
-    val turn: Int,
-    val hp: Map<String, Int>,
-    val energy: Map<String, Int>,
-    val winnerId: String?,
-)
+data class BattleSnapshot(val maxHp: Int, val attack: Int, val defense: Int, val loadout: List<String>)
 
 fun itemDisplayName(code: String): String = when (code) {
     "trail-snack" -> "Berry bun"

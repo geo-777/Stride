@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,6 +61,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,6 +88,8 @@ import com.stride.rpg.ActivityMode
 import com.stride.rpg.Destination
 import com.stride.rpg.StrideUiState
 import com.stride.rpg.StrideViewModel
+import com.stride.rpg.model.InventoryEntry
+import com.stride.rpg.model.itemDisplayName
 import com.stride.rpg.model.xpProgress
 import com.stride.rpg.ui.theme.Canvas as CanvasColor
 import com.stride.rpg.ui.theme.Coral
@@ -117,7 +122,7 @@ fun StrideApp(viewModel: StrideViewModel) {
     }
 
     if (!state.hasChosenStarter) {
-        StarterPicker(error = state.errorMessage, onChoose = { name -> viewModel.chooseStarter(name) })
+        StarterPicker(state.starterTypes, state.starterTypesError ?: state.errorMessage, state.starterTypesLoading, { viewModel.refreshStarterTypes() }, { type -> viewModel.chooseStarter(type) })
         return
     }
 
@@ -129,9 +134,9 @@ fun StrideApp(viewModel: StrideViewModel) {
         when (state.destination) {
             Destination.HOME -> HomeScreen(state, Modifier.padding(insets), onStart = { viewModel.navigate(Destination.EXPLORE) }, onBag = viewModel::openInventory)
             Destination.EXPLORE -> ActivityScreen(state, Modifier.padding(insets), viewModel)
-            Destination.COMPANION -> CompanionScreen(state, Modifier.padding(insets), viewModel::openInventory)
-            Destination.BATTLE -> BattleScreen(Modifier.padding(insets))
-            Destination.SOCIAL -> SocialScreen(Modifier.padding(insets))
+            Destination.COMPANION -> CompanionScreen(state, Modifier.padding(insets), viewModel)
+            Destination.BATTLE -> BattleScreen(state, Modifier.padding(insets), viewModel)
+            Destination.SOCIAL -> SocialScreen(state, Modifier.padding(insets), viewModel)
         }
     }
 }
@@ -221,7 +226,13 @@ private fun TrailNavigation(selected: Destination, onSelect: (Destination) -> Un
 }
 
 @Composable
-private fun StarterPicker(error: String?, onChoose: (String) -> Unit) {
+private fun StarterPicker(
+    types: List<com.stride.rpg.model.StarterType>,
+    error: String?,
+    loading: Boolean,
+    onRetry: () -> Unit,
+    onChoose: (String) -> Unit,
+) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(CanvasColor).padding(horizontal = 22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -234,11 +245,16 @@ private fun StarterPicker(error: String?, onChoose: (String) -> Unit) {
             Spacer(Modifier.height(10.dp))
             Text("Pick a trail buddy. Every little outing helps them grow.", color = Muted, fontSize = 15.sp, textAlign = TextAlign.Center)
             error?.let { Text(it, color = Color(0xFFB3261E), fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 10.dp)) }
+            if (error != null) TextButton(onClick = onRetry) { Text("TRY AGAIN", color = LeafDeep, fontWeight = FontWeight.Black) }
+            if (loading) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.padding(top = 12.dp))
+            if (!loading && types.isEmpty() && error == null) Text("No trail pals are available right now.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             Spacer(Modifier.height(25.dp))
         }
-        items(listOf("Moss" to "The curious fox", "Bramble" to "The steady bear", "Pip" to "The bold wolf")) { (name, note) ->
+        items(types, key = { it.id }) { type ->
+            val name = when (type.id) { "fox" -> "Moss"; "bear" -> "Bramble"; "wolf" -> "Pip"; else -> type.id.replaceFirstChar { it.uppercase() } }
+            val note = when (type.characterClass) { "guardian" -> "The steady bear"; "mage" -> "The curious fox"; "assassin" -> "The bold wolf"; else -> type.characterClass.replaceFirstChar { it.uppercase() } }
             Card(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp).clickable { onChoose(name) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp).clickable(enabled = !loading) { onChoose(type.id) },
                 shape = CardShape,
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -350,6 +366,17 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
         permissionLauncher.launch(permissions.toTypedArray())
     }
 
+    state.claimCandidate?.let { spawn ->
+        AlertDialog(
+            onDismissRequest = viewModel::cancelSpawnClaim,
+            title = { Text("A little trail find") },
+            text = { Text("Only claim after stopping somewhere safe. The server checks your latest verified location and activity distance.") },
+            confirmButton = { TextButton(onClick = { viewModel.confirmSpawnClaim() }) { Text("I'M STOPPED", color = LeafDeep, fontWeight = FontWeight.Black) } },
+            dismissButton = { TextButton(onClick = viewModel::cancelSpawnClaim) { Text("NOT YET", color = Muted) } },
+            containerColor = Color.White,
+        )
+    }
+
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 16.dp, bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
         item {
             Text("THE NEIGHBORHOOD", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.3.sp)
@@ -357,6 +384,12 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             Text("Location is used only while you record. Your live route is private.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
         item { TrailMapCard() }
+        if (state.nearbySpawns.isNotEmpty()) {
+            item {
+                Text("NEARBY FINDS · FROM THE SERVER", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+            }
+            items(state.nearbySpawns, key = { it.id }) { spawn -> NearbySpawnCard(spawn, state, viewModel) }
+        }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 ModeButton("Walk", ActivityMode.WALK, state.activityMode, Icons.Rounded.DirectionsWalk, viewModel::selectMode, Modifier.weight(1f), enabled = !state.activityActive && !state.activityStarting)
@@ -390,13 +423,14 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
                     Spacer(Modifier.height(14.dp))
                     val requestLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
                         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                    val requestNotification = Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     Button(
                         onClick = {
                             when {
                                 state.activityStatus in setOf("finishing", "pausing", "resuming") -> Unit
-                                state.activityPaused -> if (requestLocation) requestTrackingPermissions(resume = true) else viewModel.resumeActivity()
+                                state.activityPaused -> if (requestLocation || requestNotification) requestTrackingPermissions(resume = true) else viewModel.resumeActivity()
                                 state.activityActive -> viewModel.pauseActivity()
-                                requestLocation || (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) -> requestTrackingPermissions()
+                                requestLocation || requestNotification -> requestTrackingPermissions()
                                 else -> viewModel.startActivity()
                             }
                         },
@@ -436,6 +470,27 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             Text("No sprinting to spawns. Pull over or step aside before interacting.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 28.dp, top = 3.dp))
         }
         item { Text("GPS fixes are saved on this device first, then uploaded for server verification. Approximate local distance is not a reward.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+    }
+}
+
+@Composable
+private fun NearbySpawnCard(spawn: NearbySpawn, state: StrideUiState, viewModel: StrideViewModel) {
+    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFFFFF1CD)), contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.Star, null, tint = Color(0xFF9A6A00))
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 11.dp)) {
+                Text(itemDisplayName(spawn.item), color = Ink, fontWeight = FontWeight.ExtraBold)
+                Text(if (spawn.locked) "Level ${spawn.minUserLevel} required" else "Needs ${spawn.requiredDistanceM} m verified · ${spawn.remaining} left", color = Muted, fontSize = 11.sp)
+            }
+            Button(
+                onClick = { viewModel.requestSpawnClaim(spawn) },
+                enabled = !spawn.locked && state.activityStatus == "active" && state.verifiedDistanceM >= spawn.requiredDistanceM,
+                colors = ButtonDefaults.buttonColors(containerColor = LeafDeep),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) { Text("CLAIM", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+        }
     }
 }
 
@@ -481,7 +536,7 @@ private fun ModeButton(label: String, mode: ActivityMode, selected: ActivityMode
 }
 
 @Composable
-private fun CompanionScreen(state: StrideUiState, modifier: Modifier, onInventory: () -> Unit) {
+private fun CompanionScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
     val character = requireNotNull(state.character)
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 18.dp, bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
         item {
@@ -498,94 +553,231 @@ private fun CompanionScreen(state: StrideUiState, modifier: Modifier, onInventor
                     Spacer(Modifier.height(14.dp)); ProgressTrack(character.xpProgress())
                     Text("${character.xp} buddy XP", color = LeafDeep, fontWeight = FontWeight.Bold, fontSize = 11.sp, modifier = Modifier.padding(top = 7.dp))
                     Spacer(Modifier.height(15.dp))
-                    Text("COMBAT STATS · PREVIEW", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp, modifier = Modifier.align(Alignment.Start))
-                    Spacer(Modifier.height(7.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                        StatTile("100", "heart", Icons.Rounded.Favorite, Coral, Modifier.weight(1f))
-                        StatTile("12", "guard", Icons.Rounded.Shield, Sky, Modifier.weight(1f))
-                        StatTile("4", "moves", Icons.Rounded.Waves, Lavender, Modifier.weight(1f))
-                    }
+                    Text("EQUIPPED", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp, modifier = Modifier.align(Alignment.Start))
+                    val equipmentText = character.equipment.entries.joinToString(" · ") { (slot, item) -> "$slot: ${itemDisplayName(item)}" }.ifBlank { "No armour equipped" }
+                    val moveText = character.moves.toSortedMap().entries.joinToString(" · ") { (slot, item) -> "$slot: ${itemDisplayName(item)}" }.ifBlank { "No moves equipped" }
+                    Text(equipmentText, color = Ink, fontSize = 12.sp, modifier = Modifier.align(Alignment.Start).padding(top = 6.dp))
+                    Text(moveText, color = Muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.Start).padding(top = 4.dp))
                 }
             }
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) { Text("Your trail pack", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold); Text("Cards, snacks & keepsakes", color = Muted, fontSize = 12.sp) }
-                Text("PREVIEW", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(Color(0xFFE2F7D5)).padding(horizontal = 10.dp, vertical = 7.dp))
+                Column(Modifier.weight(1f)) { Text("Your trail pack", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold); Text("Cards and snacks saved to your account", color = Muted, fontSize = 12.sp) }
+                TextButton(onClick = { viewModel.refreshInventory() }) { Text("REFRESH", color = LeafDeep, fontWeight = FontWeight.Black, fontSize = 10.sp) }
             }
         }
-        items(listOf(Triple("Berry bun", "Snack · +20 trail XP", Sun), Triple("Fern guard", "Guard card · uncommon", Sky), Triple("Pounce", "Move card · ready to equip", Lavender))) { (title, detail, tint) ->
-            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White), modifier = Modifier.clickable(onClick = onInventory)) {
-                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(46.dp).clip(RoundedCornerShape(15.dp)).background(tint.copy(alpha = .18f)), contentAlignment = Alignment.Center) { Icon(if (title.contains("bun")) Icons.Rounded.Favorite else if (title.contains("guard")) Icons.Rounded.Shield else Icons.Rounded.Waves, null, tint = tint) }
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(title, color = Ink, fontWeight = FontWeight.ExtraBold); Text(detail, color = Muted, fontSize = 11.sp) }
-                    Text("SAMPLE", color = Muted, fontWeight = FontWeight.Black, fontSize = 9.sp)
-                }
+        state.inventoryError?.let { error -> item { Text(error, color = Color(0xFFB3261E), fontSize = 12.sp) } }
+        if (state.inventoryLoading && state.inventory.isEmpty()) item { CircularProgressIndicator(color = LeafDeep, modifier = Modifier.align(Alignment.CenterHorizontally)) }
+        if (!state.inventoryLoading && state.inventory.isEmpty()) item {
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Text("Your pack is empty. A verified outing can bring home a snack or card.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
             }
         }
-        item { Text("All items and combat stats above are sample content, not saved in your account. Inventory sync is not connected yet.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+        items(state.inventory, key = { it.item }) { entry -> InventoryCard(entry, state, viewModel) }
+        item { Text("Pack items and equipment are loaded from your account.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
     }
 }
 
 @Composable
-private fun BattleScreen(modifier: Modifier) {
-    Column(modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
-        Text("FRIENDLY DUEL", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
-        Text("Play kind. Play clever.", color = Ink, fontSize = 26.sp, fontWeight = FontWeight.Black)
-        Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color(0xFFE9E5FB))) {
-            Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { BuddyPortrait("Moss", Modifier.size(102.dp)); Text("YOU", color = Ink, fontWeight = FontWeight.Black) }
-                    Text("VS", color = Lavender, fontSize = 21.sp, fontWeight = FontWeight.Black)
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { BuddyPortrait("Bramble", Modifier.size(102.dp)); Text("FRIEND", color = Ink, fontWeight = FontWeight.Black) }
+private fun InventoryCard(entry: InventoryEntry, state: StrideUiState, viewModel: StrideViewModel) {
+    val equipped = state.character?.equipment?.containsValue(entry.item) == true || state.character?.moves?.containsValue(entry.item) == true
+    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(Modifier.fillMaxWidth().padding(15.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val tint = when (entry.type) { "food" -> Sun; "armour" -> Sky; else -> Lavender }
+                Box(Modifier.size(45.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha = .18f)), contentAlignment = Alignment.Center) {
+                    Icon(when (entry.type) { "food" -> Icons.Rounded.Favorite; "armour" -> Icons.Rounded.Shield; else -> Icons.Rounded.Waves }, null, tint = tint)
                 }
-                Spacer(Modifier.height(14.dp))
-                Text("A tiny arena, a big high five.", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
-                Text("Battles are turn-based. Your buddy's gear is saved when a duel begins.", color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center)
-                Spacer(Modifier.height(14.dp))
-                Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("DUEL PREVIEW", fontWeight = FontWeight.Black, letterSpacing = .8.sp) }
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                    Text(itemDisplayName(entry.item), color = Ink, fontWeight = FontWeight.ExtraBold)
+                    Text("${entry.type.replaceFirstChar { it.uppercase() }} · ${entry.quantity} owned · level ${entry.level}", color = Muted, fontSize = 11.sp)
+                }
+                if (equipped) Text("EQUIPPED", color = LeafDeep, fontSize = 9.sp, fontWeight = FontWeight.Black)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
+                when {
+                    entry.type == "food" && entry.quantity > 0 -> Button(onClick = { viewModel.feed(entry.item) }, enabled = state.inventoryBusyItem == null, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) { Text(if (state.inventoryBusyItem == entry.item) "FEEDING…" else "FEED PAL", fontSize = 10.sp, fontWeight = FontWeight.Black) }
+                    entry.type == "armour" || entry.type == "move" -> {
+                        val cost = if (entry.level == 0) 1 else 5 * entry.level
+                        Button(onClick = { viewModel.upgrade(entry.item) }, enabled = entry.quantity >= cost && state.inventoryBusyItem == null, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) {
+                            Text(if (entry.level == 0) "UNLOCK · $cost CARD" else "UPGRADE · $cost CARDS", fontSize = 9.sp, fontWeight = FontWeight.Black)
+                        }
+                        if (entry.level > 0 && entry.type == "armour") OutlinedButton(onClick = { viewModel.equip(entry.item, "body") }, enabled = !equipped && state.inventoryBusyItem == null, modifier = Modifier.weight(1f)) { Text("EQUIP BODY", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                        if (entry.level > 0 && entry.type == "move") OutlinedButton(onClick = { viewModel.equipMove(entry.item, 1) }, enabled = !equipped && state.inventoryBusyItem == null, modifier = Modifier.weight(1f)) { Text("EQUIP MOVE 1", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                    }
+                }
             }
         }
-        Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-            Row(Modifier.padding(17.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Shield, null, tint = Sky, modifier = Modifier.size(28.dp))
-                Column(Modifier.padding(start = 12.dp)) { Text("A fair fight", color = Ink, fontWeight = FontWeight.ExtraBold); Text("Same turn timer, no surprise power-ups. Friendly matches don't affect rank.", color = Muted, fontSize = 12.sp) }
-            }
-        }
-        Spacer(Modifier.weight(1f))
-        Text("Battle service is a visual preview and isn't connected yet.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
     }
 }
 
 @Composable
-private fun SocialScreen(modifier: Modifier) {
+private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
+    val battle = state.battle
+    val userId = state.user?.id
+    if (state.confirmSurrender) AlertDialog(
+        onDismissRequest = viewModel::cancelSurrender,
+        title = { Text("Leave this duel?") },
+        text = { Text("The other player will be declared the winner.") },
+        confirmButton = { TextButton(onClick = { viewModel.surrenderBattle() }) { Text("SURRENDER", color = Color(0xFFB3261E), fontWeight = FontWeight.Black) } },
+        dismissButton = { TextButton(onClick = viewModel::cancelSurrender) { Text("KEEP PLAYING", color = LeafDeep) } },
+        containerColor = Color.White,
+    )
+    LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 18.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Text("FRIENDLY DUEL", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
+            Text("Play kind. Play clever.", color = Ink, fontSize = 26.sp, fontWeight = FontWeight.Black)
+            Text("Server-run turns · 20 seconds per move", color = Muted, fontSize = 12.sp)
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = state.battleIdInput, onValueChange = viewModel::setBattleIdInput, label = { Text("Battle code") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(15.dp))
+                Button(onClick = { viewModel.loadBattle() }, enabled = !state.battleBusy, colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) { Text("OPEN", fontWeight = FontWeight.Black) }
+            }
+        }
+        state.battleError?.let { error -> item { Text(error, color = Color(0xFFB3261E), fontSize = 12.sp) } }
+        if (battle == null) item {
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color(0xFFE9E5FB))) {
+                Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Rounded.SportsKabaddi, null, tint = Lavender, modifier = Modifier.size(42.dp))
+                    Spacer(Modifier.height(9.dp))
+                    Text("Your next duel starts with a friend.", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
+                    Text("Find a friend in Crew, send a challenge, then share its code so they can join.", color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+        }
+        if (battle != null) {
+            item {
+                Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color(0xFFE9E5FB))) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(battle.status.uppercase(), color = Lavender, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Text(if (battle.status == "pending") "Challenge sent" else if (battle.status == "active") "Turn ${battle.turn + 1}" else if (battle.winnerId == userId) "You win!" else "Duel complete", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                        Text("Share this code with your friend", color = Muted, fontSize = 11.sp)
+                        SelectionContainer { Text(battle.id, color = LeafDeep, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(7.dp)) }
+                        if (battle.status != "pending") {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                                val currentUserId = userId.orEmpty()
+                                val opponentId = if (battle.playerOneId == currentUserId) battle.playerTwoId else battle.playerOneId
+                                BattlePlayerCard("You", battle.hp[currentUserId].orZero(), battle.energy[currentUserId].orZero(), battle.snapshots[currentUserId]?.maxHp ?: 100, state.selectedStarter, Modifier.weight(1f))
+                                Text("VS", color = Lavender, fontWeight = FontWeight.Black, modifier = Modifier.padding(horizontal = 8.dp))
+                                val opponent = state.friends.friends.firstOrNull { it.id == opponentId }?.username ?: "Friend"
+                                BattlePlayerCard(opponent, battle.hp[opponentId].orZero(), battle.energy[opponentId].orZero(), battle.snapshots[opponentId]?.maxHp ?: 100, "Trail pal", Modifier.weight(1f))
+                            }
+                        }
+                        if (battle.status == "pending" && battle.playerTwoId == userId) {
+                            Button(onClick = { viewModel.acceptBattle() }, enabled = !state.battleBusy, modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp), colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("ACCEPT FRIENDLY DUEL", fontWeight = FontWeight.Black) }
+                        } else if (battle.status == "pending") {
+                            Text("Waiting for your friend to accept.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+                        }
+                        if (battle.status == "active") {
+                            val yourTurn = (battle.turn % 2 == 0 && battle.playerOneId == userId) || (battle.turn % 2 == 1 && battle.playerTwoId == userId)
+                            Text(if (yourTurn) "Your turn. Pick a move." else "Waiting for the other player.", color = if (yourTurn) LeafDeep else Muted, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp))
+                            if (yourTurn) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(top = 8.dp)) {
+                                    Button(onClick = { viewModel.submitBattleAction("strike") }, enabled = !state.battleBusy, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) { Text("STRIKE", fontWeight = FontWeight.Black, fontSize = 10.sp) }
+                                    Button(onClick = { viewModel.submitBattleAction("heavy") }, enabled = !state.battleBusy && battle.energy[userId.orEmpty()].orZero() >= 2, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Ink)) { Text("HEAVY · 2", fontWeight = FontWeight.Black, fontSize = 10.sp) }
+                                    Button(onClick = { viewModel.submitBattleAction("guard") }, enabled = !state.battleBusy, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Sky, contentColor = Ink)) { Text("GUARD", fontWeight = FontWeight.Black, fontSize = 10.sp) }
+                                }
+                            }
+                        }
+                        if (battle.status == "active") TextButton(onClick = viewModel::requestSurrender) { Text("SURRENDER", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                    }
+                }
+            }
+        }
+        item {
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Shield, null, tint = Sky, modifier = Modifier.size(26.dp))
+                    Column(Modifier.padding(start = 12.dp)) { Text("A fair fight", color = Ink, fontWeight = FontWeight.ExtraBold); Text("Battle turns and results come from the server. Friendly matches use the same turn rules.", color = Muted, fontSize = 12.sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BattlePlayerCard(name: String, hp: Int, energy: Int, maxHp: Int, buddy: String, modifier: Modifier = Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        BuddyPortrait(buddy, Modifier.size(74.dp))
+        Text(name, color = Ink, fontWeight = FontWeight.Black, fontSize = 12.sp)
+        Text("$hp HP · $energy energy", color = Muted, fontSize = 10.sp)
+        ProgressTrack((hp.toFloat() / maxHp.coerceAtLeast(1)).coerceIn(0f, 1f))
+    }
+}
+
+private fun Int?.orZero(): Int = this ?: 0
+
+@Composable
+private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 18.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Text("THE TRAIL CREW", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
             Text("Good miles, better company.", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Black)
         }
-        item {
-            Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = Leaf, contentColor = Ink)) { Text("FRIEND SEARCH PREVIEW", fontWeight = FontWeight.Black) }
-        }
-        item { Text("SAMPLE CREW · NOT YOUR FRIENDS", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp, modifier = Modifier.padding(top = 3.dp)) }
-        items(listOf(Triple("You", "2.4 km · 3 good days", LeafDeep), Triple("Ari", "3.1 km · 2 good days", Sky), Triple("Niko", "1.8 km · 4 good days", Coral))) { (name, detail, tint) ->
+        item { OutlinedTextField(value = state.friendSearchQuery, onValueChange = viewModel::setFriendSearchQuery, label = { Text("Find people by username") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) }
+        state.socialError?.let { error -> item { Text(error, color = Color(0xFFB3261E), fontSize = 12.sp) } }
+        if (state.friendSearchResults.isNotEmpty()) item { Text("MATCHING TRAILBLAZERS", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp) }
+        items(state.friendSearchResults, key = { "search:${it.id}" }) { person ->
+            val connected = state.friends.friends.any { it.id == person.id }
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                Row(Modifier.fillMaxWidth().padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(44.dp).clip(CircleShape).background(tint.copy(alpha = .15f)), contentAlignment = Alignment.Center) { Text(name.take(1), color = tint, fontWeight = FontWeight.Black, fontSize = 18.sp) }
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(name, color = Ink, fontWeight = FontWeight.ExtraBold); Text(detail, color = Muted, fontSize = 11.sp) }
-                    if (name == "You") Icon(Icons.Rounded.Star, null, tint = Sun) else Text("CHEER", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(person.username.take(1).uppercase(), color = Sky, fontWeight = FontWeight.Black, fontSize = 18.sp, modifier = Modifier.clip(CircleShape).background(Sky.copy(alpha = .15f)).padding(11.dp))
+                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
+                    OutlinedButton(onClick = { viewModel.requestFriend(person.id) }, enabled = !connected) { Text(if (connected) "FRIENDS" else "ADD", fontSize = 10.sp, fontWeight = FontWeight.Black) }
                 }
+            }
+        }
+        if (state.friends.pendingReceived.isNotEmpty()) item { Text("REQUESTS FOR YOU", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp) }
+        items(state.friends.pendingReceived, key = { "pending:${it.id}" }) { person ->
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Wants to join your crew", color = Muted, fontSize = 11.sp) }
+                    TextButton(onClick = { viewModel.rejectFriend(person.id) }) { Text("SKIP", color = Muted, fontWeight = FontWeight.Bold) }
+                    Button(onClick = { viewModel.acceptFriend(person.id) }, colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) { Text("ACCEPT", fontSize = 10.sp, fontWeight = FontWeight.Black) }
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Your friends", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = { viewModel.refreshSocial() }) { Text("REFRESH", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black) }
+            }
+        }
+        if (state.friends.friends.isEmpty()) item { Text("Your crew is just getting started. Search by username above.", color = Muted, fontSize = 12.sp) }
+        items(state.friends.friends, key = { "friend:${it.id}" }) { person ->
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(42.dp).clip(CircleShape).background(Color(0xFFE2F7D5)), contentAlignment = Alignment.Center) { Text(person.username.take(1).uppercase(), color = LeafDeep, fontWeight = FontWeight.Black) }
+                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
+                    Button(onClick = { viewModel.createBattle(person.id) }, enabled = !state.battleBusy, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("CHALLENGE", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Crew board", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = { viewModel.setLeaderboardType("fitness") }) { Text("FITNESS", color = if (state.leaderboardType == "fitness") LeafDeep else Muted, fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                TextButton(onClick = { viewModel.setLeaderboardType("combat") }) { Text("DUEL", color = if (state.leaderboardType == "combat") LeafDeep else Muted, fontSize = 9.sp, fontWeight = FontWeight.Black) }
+            }
+        }
+        items(state.leaderboard, key = { "rank:${it.id}" }) { row ->
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(Color.White).padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("#${row.rank}", color = LeafDeep, fontWeight = FontWeight.Black, modifier = Modifier.width(42.dp))
+                Text(row.username, color = Ink, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("${row.score} ${if (state.leaderboardType == "fitness") "XP" else "rating"}", color = Muted, fontSize = 11.sp)
             }
         }
         item {
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF1CD))) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Favorite, null, tint = Coral)
-                    Text("  Your crew sees weekly totals, never your live location or route endpoints.", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("  Your exact route and live location are not shown to friends on this screen.", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
-        item { Text("Sample crew · profiles and leaderboards are not connected yet.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
     }
 }
 

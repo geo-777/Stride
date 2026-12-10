@@ -63,17 +63,22 @@ class ActivityTrackingService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        val current = store.get(id)
+        if (current == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
         when (intent?.action) {
             ACTION_PAUSE -> pauseCapture(id)
             ACTION_RESUME -> resumeCapture(id)
             ACTION_FINISH -> finishCapture(id)
             ACTION_START -> {
-                if (store.get(id)?.status == "paused") resumeCapture(id) else beginLocationUpdates(id)
+                if (current.status == "paused") resumeCapture(id) else beginLocationUpdates(id)
             }
             else -> {
-                val current = store.get(id)
-                if (current?.status == "active") beginLocationUpdates(id)
+                if (current.status == "active") beginLocationUpdates(id)
             }
         }
         if (loopJob?.isActive != true) loopJob = serviceScope.launch { syncLoop(id) }

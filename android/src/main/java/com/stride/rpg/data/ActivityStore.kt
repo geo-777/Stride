@@ -40,10 +40,12 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
             last_longitude REAL,
             next_sequence INTEGER NOT NULL DEFAULT 0,
             started_at_ms INTEGER NOT NULL,
+            last_timestamp TEXT,
             last_error TEXT,
             xp_awarded INTEGER NOT NULL DEFAULT 0,
             user_xp INTEGER,
             user_level INTEGER,
+            last_accuracy_m REAL,
             updated_at INTEGER NOT NULL
         )""".trimIndent())
         db.execSQL("""CREATE TABLE samples (
@@ -88,7 +90,14 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
 
     @Synchronized
     fun setStatus(activityId: String, status: String) {
-        writableDatabase.update("sessions", ContentValues().apply { put("status", status); put("updated_at", System.currentTimeMillis()) }, "activity_id = ?", arrayOf(activityId))
+        val values = ContentValues().apply {
+            put("status", status)
+            if (status == "paused") {
+                putNull("last_latitude"); putNull("last_longitude"); putNull("last_timestamp"); putNull("last_accuracy_m")
+            }
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("sessions", values, "activity_id = ?", arrayOf(activityId))
     }
 
     @Synchronized
@@ -104,20 +113,27 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val session = db.rawQuery("SELECT next_sequence, local_distance_m, started_at_ms FROM sessions WHERE activity_id = ?", arrayOf(activityId)).use { cursor ->
+            val session = db.rawQuery("SELECT next_sequence, local_distance_m, started_at_ms, last_latitude, last_longitude, last_timestamp, last_accuracy_m FROM sessions WHERE activity_id = ?", arrayOf(activityId)).use { cursor ->
                 if (!cursor.moveToFirst()) return false
-                Triple(cursor.getInt(0), cursor.getInt(1), cursor.getLong(2))
+                SessionFix(
+                    sequence = cursor.getInt(0), distanceM = cursor.getInt(1), startedAtMs = cursor.getLong(2),
+                    latitude = if (cursor.isNull(3)) null else cursor.getDouble(3),
+                    longitude = if (cursor.isNull(4)) null else cursor.getDouble(4),
+                    timestamp = if (cursor.isNull(5)) null else cursor.getString(5),
+                    accuracyM = if (cursor.isNull(6)) null else cursor.getDouble(6),
+                )
             }
-            if (location.time < session.third - 5_000L || location.time > System.currentTimeMillis() + 5_000L) return false
-            val sequence = session.first
-            val previous = db.rawQuery("SELECT timestamp, latitude, longitude, accuracy_m FROM samples WHERE activity_id = ? ORDER BY sequence DESC LIMIT 1", arrayOf(activityId)).use { cursor ->
-                if (!cursor.moveToFirst()) null else PreviousFix(cursor.getString(0), cursor.getDouble(1), cursor.getDouble(2), cursor.getDouble(3))
-            }
-            if (previous != null && timestamp <= previous.timestamp) return false
-            var localDistance = session.second
+            if (location.time < session.startedAtMs - 5_000L || location.time > System.currentTimeMillis() + 5_000L) return false
+            val sequence = session.sequence
+            val previous = if (session.timestamp != null && session.latitude != null && session.longitude != null && session.accuracyM != null) {
+                PreviousFix(session.timestamp, session.latitude, session.longitude, session.accuracyM)
+            } else null
+            val previousTimeMs = previous?.let { Instant.parse(it.timestamp).toEpochMilli() }
+            if (previousTimeMs != null && location.time <= previousTimeMs) return false
+            var localDistance = session.distanceM
             if (previous != null && previous.accuracyM <= 50 && location.accuracy <= 50) {
                 val meters = haversine(previous.latitude, previous.longitude, location.latitude, location.longitude)
-                val seconds = (Instant.parse(timestamp).toEpochMilli() - Instant.parse(previous.timestamp).toEpochMilli()) / 1000.0
+                val seconds = (location.time - requireNotNull(previousTimeMs)) / 1000.0
                 if (seconds > 0 && meters / seconds <= 12.0) localDistance += meters.toInt()
             }
             db.insertOrThrow("samples", null, ContentValues().apply {
@@ -126,7 +142,8 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
             })
             db.update("sessions", ContentValues().apply {
                 put("next_sequence", sequence + 1); put("local_distance_m", localDistance)
-                put("last_latitude", location.latitude); put("last_longitude", location.longitude); put("updated_at", System.currentTimeMillis())
+                put("last_latitude", location.latitude); put("last_longitude", location.longitude)
+                put("last_timestamp", timestamp); put("last_accuracy_m", location.accuracy.toDouble()); put("updated_at", System.currentTimeMillis())
             }, "activity_id = ?", arrayOf(activityId))
             db.setTransactionSuccessful()
             return true
@@ -189,6 +206,15 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
     }
 
     private data class PreviousFix(val timestamp: String, val latitude: Double, val longitude: Double, val accuracyM: Double)
+    private data class SessionFix(
+        val sequence: Int,
+        val distanceM: Int,
+        val startedAtMs: Long,
+        val latitude: Double?,
+        val longitude: Double?,
+        val timestamp: String?,
+        val accuracyM: Double?,
+    )
 
     private companion object {
         const val SESSION_QUERY = """SELECT sessions.activity_id, mode, status, local_distance_m, verified_distance_m,

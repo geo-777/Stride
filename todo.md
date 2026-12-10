@@ -2,6 +2,10 @@
 
 Use this as the implementation checklist. P0 = essential demo; P1 = important if time permits; P2 = stretch. Assumption: four developers, 24 hours; adjust after confirming team and event duration. See `context.md` for rules and architecture.
 
+## Implementation status
+
+Backend behavior is covered by automated tests, including race checks and PostgreSQL store integration. Android source is implemented incrementally but has not been built, launched, or tested in this workspace. Device, deployment, sensor validation, and demo acceptance tasks remain open. Runtime persistence currently uses a versioned PostgreSQL JSONB aggregate; the normalized PostGIS schema remains a future migration path.
+
 ## 0. Setup and decisions (P0)
 
 - [ ] Confirm team size, event duration and allowed prebuilt dependencies.
@@ -11,7 +15,7 @@ Use this as the implementation checklist. P0 = essential demo; P1 = important if
 - [ ] Agree combat turn rules, move definitions, damage formula and timeout behaviour.
 - [ ] Choose map tile provider, hosting and supported Android versions.
 - [ ] Create repository, branches and environment configuration templates.
-- [ ] Initialize Kotlin/Compose project and backend Go/Gin project.
+- [x] Initialize Kotlin/Compose project and backend Go/Gin project.
 - [ ] Set up PostgreSQL/PostGIS and migrations; seed starters/items.
 - [ ] Define API payloads, units, error responses, auth and idempotency conventions.
 - [ ] Prepare original/licensed character and item assets.
@@ -19,14 +23,14 @@ Use this as the implementation checklist. P0 = essential demo; P1 = important if
 ## 1. Authentication and onboarding (P0)
 
 - [ ] Create users and token/session schema.
-- [ ] Implement register/login and authentication middleware.
+- [x] Implement register/login and authentication middleware.
 - [ ] Implement secure password hashing and token storage/expiry.
 - [ ] Build login and registration screens.
 - [ ] Build starter character selection.
 - [ ] Initialize user and character at level 0 atomically.
-- [ ] Implement profile and character fetch APIs.
+- [x] Implement profile and character fetch APIs.
 - [ ] Implement navigation and authenticated application state.
-- [ ] Test duplicate registration and duplicate starter selection.
+- [x] Test duplicate registration and duplicate starter selection.
 
 ## 2. Activity tracking (P0)
 
@@ -37,10 +41,10 @@ Use this as the implementation checklist. P0 = essential demo; P1 = important if
 - [ ] Implement start/pause/resume/finish and session state persistence.
 - [ ] Calculate distance, duration and pace; filter poor GPS accuracy and stationary drift.
 - [ ] Build live activity screen with route and statistics.
-- [ ] Create activity session/sample APIs with ordered sequence numbers.
+- [x] Create activity session/sample APIs with ordered sequence numbers.
 - [ ] Batch samples and retry without double counting.
-- [ ] Implement server-side validated distance accumulation.
-- [ ] Implement idempotent finish and activity summary.
+- [x] Implement server-side validated distance accumulation.
+- [x] Implement idempotent finish and activity summary.
 - [ ] Test screen-off tracking, denied permissions and temporary disconnection.
 
 ## 3. Activity recognition and anti-cheat (P0)
@@ -51,7 +55,7 @@ Use this as the implementation checklist. P0 = essential demo; P1 = important if
 - [ ] Combine motion classification, GPS speed/accuracy and selected mode.
 - [ ] Flag implausible jumps, timestamps, speed and conflicting movement signals.
 - [ ] Pause reward accumulation for suspected vehicle/ambiguous segments; show reason.
-- [ ] Validate sample sequence and eligibility on backend.
+- [x] Validate sample sequence and eligibility on backend.
 - [ ] Test real walking, running, cycling, car/bus travel, stationary drift and mode transitions.
 - [ ] Document false positives, unsupported devices and limitations; do not claim perfect verification.
 
@@ -78,11 +82,11 @@ Use this as the implementation checklist. P0 = essential demo; P1 = important if
 - [ ] Seed food types, armour cards and move cards with rarity and requirements.
 - [ ] Implement user XP and character XP calculation with deduplicated transactions.
 - [ ] Implement level threshold evaluation and unlocks.
-- [ ] Implement inventory fetch and quantity accounting.
-- [ ] Implement food consumption and character XP grant atomically.
-- [ ] Implement first-card unlock and duplicate-card upgrades.
-- [ ] Implement armour slots, move slots and ownership/level checks.
-- [ ] Implement derived combat stats.
+- [x] Implement inventory fetch and quantity accounting.
+- [x] Implement food consumption and character XP grant atomically.
+- [x] Implement first-card unlock and duplicate-card upgrades.
+- [x] Implement armour slots, move slots and ownership/level checks.
+- [x] Implement derived combat stats.
 - [ ] Build character dashboard with XP bars and stats.
 - [ ] Build inventory, feed, upgrade, equip and move-selection screens.
 - [ ] Test insufficient cards/food, invalid slots, simultaneous upgrades and repeated XP awards.
@@ -90,22 +94,22 @@ Use this as the implementation checklist. P0 = essential demo; P1 = important if
 ## 6. Combat (P0)
 
 - [ ] Define turn-based rules, HP, energy, actions and effects.
-- [ ] Implement deterministic server-authoritative battle state machine.
-- [ ] Implement battle create/accept with loadout snapshots.
-- [ ] Implement action submission with turn, participant and energy validation.
+- [x] Implement deterministic server-authoritative battle state machine.
+- [x] Implement battle create/accept with loadout snapshots.
+- [x] Implement action submission with turn, participant and energy validation.
 - [ ] Resolve attack, guard and special moves; regenerate energy.
 - [ ] Persist battle state, actions and winner.
 - [ ] Implement REST polling fallback and authenticated WebSocket updates if feasible.
-- [ ] Handle duplicate actions, timeout, surrender and reconnect.
+- [x] Handle duplicate actions, timeout, surrender and reconnect.
 - [ ] Build battle invite, arena, move buttons, HP/energy indicators and result screens.
 - [ ] Test two users on two devices, including invalid moves and reconnect.
 
 ## 7. Friends and leaderboards (P1)
 
 - [ ] Implement user search and profile viewing.
-- [ ] Implement send/accept/reject friend requests and friendship constraints.
+- [x] Implement send/accept/reject friend requests and friendship constraints.
 - [ ] Build friends list and friend challenge flow.
-- [ ] Implement fitness XP leaderboard and combat leaderboard.
+- [x] Implement fitness XP leaderboard and combat leaderboard.
 - [ ] Build leaderboard UI and friend-only filtering.
 - [ ] Add public activity summaries without exposing exact live locations or home endpoints.
 - [ ] Test authorization and privacy boundaries.

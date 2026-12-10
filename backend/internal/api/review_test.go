@@ -1,15 +1,26 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"stride/backend/internal/store"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func TestAuthenticationRequiresBearerScheme(t *testing.T) {
@@ -159,6 +170,150 @@ func TestActivityRewardsPersistAcrossServerRestart(t *testing.T) {
 	retryUser := retrySummary["user"].(map[string]any)
 	if retryUser["xp"].(float64) != firstXP {
 		t.Fatalf("finish retry changed XP after restart: before=%v after=%v", firstXP, retryUser["xp"])
+	}
+}
+
+type failingSaveStateStore struct {
+	mu      sync.Mutex
+	payload []byte
+	fail    bool
+}
+
+func (m *failingSaveStateStore) WithState(_ context.Context, load store.LoadFunc, save store.SaveFunc, operation store.Operation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := load(m.payload); err != nil {
+		return err
+	}
+	commit, err := operation()
+	if err != nil || !commit {
+		return err
+	}
+	updated, err := save()
+	if err != nil {
+		return err
+	}
+	if m.fail {
+		return errors.New("simulated persistence failure")
+	}
+	m.payload = append([]byte(nil), updated...)
+	return nil
+}
+
+func TestPersistenceFailureRollsBackHTTPMutation(t *testing.T) {
+	persistent := &failingSaveStateStore{payload: []byte("{}"), fail: true}
+	first := newTestServer()
+	first.SetStore(persistent)
+	rr := call(t, first.Handler(), http.MethodPost, "/auth/register", "", map[string]string{
+		"username": "rollbackuser", "password": "good-password-123",
+	})
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("registration with failed persistence status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if !json.Valid(persistent.payload) || string(persistent.payload) != "{}" {
+		t.Fatalf("failed persistence changed durable payload: %s", persistent.payload)
+	}
+
+	// Turn persistence back on and reuse the same username. A failed response
+	// must not leave a process-local account that conflicts with durable state.
+	persistent.fail = false
+	second := newTestServer()
+	second.SetStore(persistent)
+	retry := call(t, second.Handler(), http.MethodPost, "/auth/register", "", map[string]string{
+		"username": "rollbackuser", "password": "good-password-123",
+	})
+	if retry.Code != http.StatusCreated {
+		t.Fatalf("retry after persistence rollback status = %d: %s", retry.Code, retry.Body.String())
+	}
+}
+
+func TestPostgresHTTPStateSurvivesServerRestart(t *testing.T) {
+	dsn := os.Getenv("STRIDE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set STRIDE_TEST_DATABASE_URL to an isolated PostgreSQL test database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	adminConfig, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse PostgreSQL test URL: %v", err)
+	}
+	adminDB := stdlib.OpenDB(*adminConfig)
+	t.Cleanup(func() { _ = adminDB.Close() })
+	if err := adminDB.PingContext(ctx); err != nil {
+		t.Fatalf("connect to PostgreSQL test database: %v", err)
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("stride_api_test_%x", suffix)
+	if _, err := adminDB.ExecContext(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+		t.Fatalf("create isolated test schema: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_, _ = adminDB.ExecContext(cleanupCtx, "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
+	})
+	testConfig, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testConfig.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*testConfig)
+	db.SetMaxOpenConns(12)
+	t.Cleanup(func() { _ = db.Close() })
+	stateStore := store.NewPostgres(db)
+	if err := stateStore.Migrate(ctx); err != nil {
+		t.Fatalf("migrate isolated state store: %v", err)
+	}
+
+	secret := []byte("test-signing-secret-at-least-32-bytes-long")
+	first := NewServer(secret)
+	first.SetStore(stateStore)
+	firstHandler := first.Handler()
+	token := register(t, firstHandler, "postgresrestart")
+	starter(t, firstHandler, token)
+	started := call(t, firstHandler, http.MethodPost, "/activities/start", token, map[string]string{"mode": "walking"})
+	if started.Code != http.StatusCreated {
+		t.Fatalf("start status = %d: %s", started.Code, started.Body.String())
+	}
+	activity := decode[Activity](t, started)
+	base := time.Now().UTC().Add(-time.Second)
+	points := []any{
+		map[string]any{"sequence": 0, "timestamp": base, "latitude": 12.0, "longitude": 77.0, "accuracy_m": 5.0},
+		map[string]any{"sequence": 1, "timestamp": base.Add(3 * time.Second), "latitude": 12.0001, "longitude": 77.0, "accuracy_m": 5.0},
+	}
+	uploaded := call(t, firstHandler, http.MethodPost, "/activities/"+activity.ID+"/samples", token, map[string]any{"samples": points})
+	if uploaded.Code != http.StatusOK {
+		t.Fatalf("sample status = %d: %s", uploaded.Code, uploaded.Body.String())
+	}
+	finished := call(t, firstHandler, http.MethodPost, "/activities/"+activity.ID+"/finish", token, map[string]any{})
+	if finished.Code != http.StatusOK {
+		t.Fatalf("finish status = %d: %s", finished.Code, finished.Body.String())
+	}
+	firstSummary := decode[map[string]any](t, finished)
+	firstXP := firstSummary["user"].(map[string]any)["xp"].(float64)
+
+	second := NewServer(secret)
+	second.SetStore(stateStore)
+	secondHandler := second.Handler()
+	profile := call(t, secondHandler, http.MethodGet, "/users/me", token, nil)
+	if profile.Code != http.StatusOK {
+		t.Fatalf("profile after PostgreSQL server restart status = %d: %s", profile.Code, profile.Body.String())
+	}
+	user := decode[User](t, profile)
+	if float64(user.XP) != firstXP {
+		t.Fatalf("persisted XP = %d, want %v", user.XP, firstXP)
+	}
+	listed := call(t, secondHandler, http.MethodGet, "/activities", token, nil)
+	if listed.Code != http.StatusOK {
+		t.Fatalf("activity history after PostgreSQL server restart status = %d", listed.Code)
+	}
+	activities := decode[[]Activity](t, listed)
+	if len(activities) != 1 || activities[0].ID != activity.ID || activities[0].Status != "finished" {
+		t.Fatalf("activity state after PostgreSQL restart = %+v", activities)
 	}
 }
 

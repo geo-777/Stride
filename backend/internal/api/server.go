@@ -41,6 +41,7 @@ type Activity struct {
 	MilestonesAwarded     int       `json:"milestones_awarded"`
 	DurationSeconds       int       `json:"duration_seconds"`
 	XP                    AwardedXP `json:"xp_awarded"`
+	CharacterXPAwarded    int       `json:"character_xp_awarded"`
 	NextSequence          int       `json:"next_sequence"`
 	LastLat               float64   `json:"-"`
 	LastLon               float64   `json:"-"`
@@ -93,32 +94,34 @@ type Battle struct {
 }
 
 type Server struct {
-	mu               sync.Mutex
-	requestMu        sync.Mutex
-	secret           []byte
-	users            map[string]*userRecord
-	byName           map[string]string
-	activities       map[string]*Activity
-	activityOwner    map[string]string
-	characters       map[string]string
-	characterXP      map[string]int
-	spawns           map[string]*Spawn
-	configuredSpawns map[string]Spawn
-	inventory        map[string]map[string]int
-	claims           map[string]map[string]bool
-	items            map[string]itemDefinition
-	itemLevels       map[string]map[string]int
-	equipment        map[string]map[string]string
-	moves            map[string]map[int]string
-	battles          map[string]*Battle
-	appliedKeys      map[string]map[string]bool
-	friends          map[string]map[string]bool
-	friendRequests   map[string]map[string]bool
-	stateStore       store.Store
+	mu                   sync.Mutex
+	requestMu            sync.Mutex
+	secret               []byte
+	users                map[string]*userRecord
+	byName               map[string]string
+	activities           map[string]*Activity
+	activityOwner        map[string]string
+	characters           map[string]string
+	characterXP          map[string]int
+	userXPRemainder      map[string]int
+	characterXPRemainder map[string]int
+	spawns               map[string]*Spawn
+	configuredSpawns     map[string]Spawn
+	inventory            map[string]map[string]int
+	claims               map[string]map[string]bool
+	items                map[string]itemDefinition
+	itemLevels           map[string]map[string]int
+	equipment            map[string]map[string]string
+	moves                map[string]map[int]string
+	battles              map[string]*Battle
+	appliedKeys          map[string]map[string]bool
+	friends              map[string]map[string]bool
+	friendRequests       map[string]map[string]bool
+	stateStore           store.Store
 }
 
 func NewServer(secret []byte) *Server {
-	s := &Server{secret: append([]byte(nil), secret...), users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{"trail-snack": {Kind: "food"}, "iron-guard": {Kind: "armour", Card: true, Defense: 8}, "quick-strike": {Kind: "move", Card: true, Attack: 3}}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
+	s := &Server{secret: append([]byte(nil), secret...), users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, userXPRemainder: map[string]int{}, characterXPRemainder: map[string]int{}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{"trail-snack": {Kind: "food"}, "iron-guard": {Kind: "armour", Card: true, Defense: 8}, "quick-strike": {Kind: "move", Card: true, Attack: 3}}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
 	return s
 }
 func (s *Server) SetStore(stateStore store.Store) { s.stateStore = stateStore }
@@ -519,7 +522,7 @@ func (s *Server) finishActivity(c *gin.Context) {
 		return
 	}
 	if a.Status == "finished" {
-		c.JSON(200, gin.H{"activity": a, "xp_awarded": int(a.XP), "user": s.users[uid(c)].User})
+		c.JSON(200, gin.H{"activity": a, "xp_awarded": int(a.XP), "character_xp_awarded": a.CharacterXPAwarded, "character_xp": s.characterXP[uid(c)], "user": s.users[uid(c)].User})
 		return
 	}
 	if a.Status != "active" && a.Status != "paused" {
@@ -537,12 +540,16 @@ func (s *Server) finishActivity(c *gin.Context) {
 	}
 	a.Status = "finished"
 	rate := map[string]int{"walking": 100, "running": 150, "cycling": 40}[a.Mode]
-	gain := a.VerifiedDistanceM * rate / 1000
+	gain := 0
+	gain, s.userXPRemainder[uid(c)] = awardXP(a.VerifiedDistanceM, rate, s.userXPRemainder[uid(c)])
 	a.XP = AwardedXP(gain)
+	characterRate := map[string]int{"walking": 50, "running": 75, "cycling": 20}[a.Mode]
+	a.CharacterXPAwarded, s.characterXPRemainder[uid(c)] = awardXP(a.VerifiedDistanceM, characterRate, s.characterXPRemainder[uid(c)])
 	u := s.users[uid(c)]
 	u.XP += gain
 	u.Level = levelForXP(u.XP)
-	c.JSON(200, gin.H{"activity": a, "xp_awarded": gain, "user": u.User})
+	s.characterXP[uid(c)] += a.CharacterXPAwarded
+	c.JSON(200, gin.H{"activity": a, "xp_awarded": gain, "character_xp_awarded": a.CharacterXPAwarded, "character_xp": s.characterXP[uid(c)], "user": u.User})
 }
 func levelForXP(xp int) int {
 	level := 0
@@ -551,6 +558,10 @@ func levelForXP(xp int) int {
 		level++
 	}
 	return level
+}
+func awardXP(distanceM, ratePerKM, remainder int) (int, int) {
+	total := distanceM*ratePerKM + remainder
+	return total / 1000, total % 1000
 }
 func (s *Server) listActivities(c *gin.Context) {
 	s.mu.Lock()
