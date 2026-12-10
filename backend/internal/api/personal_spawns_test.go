@@ -89,6 +89,9 @@ func TestMilestoneSpawnsArePrivateNearbyDurableAndSettledOnce(t *testing.T) {
 
 func TestPersonalPlacementWorksWithoutSeedsAndStaysInsideClaimRadius(t *testing.T) {
 	s := newTestServer()
+	if got := s.placePersonalRewardLocked("route-owner", "route", "trail-snack", 12.3, 77.4, time.Now()); got == nil || got.Lat != 12.3 || got.Lon != 77.4 {
+		t.Fatalf("default marker should stay on the validated activity route: %+v", got)
+	}
 	for _, radius := range []float64{25, 200, 500} {
 		if err := s.SetClaimRadius(radius); err != nil {
 			t.Fatal(err)
@@ -133,6 +136,29 @@ func TestClaimedPublicSpawnDisappearsOnlyForClaimant(t *testing.T) {
 		}
 		if count != want {
 			t.Fatalf("shared nearby count %d want %d", count, want)
+		}
+	}
+}
+
+func TestCommonPublicSpawnCanBeClaimedByEachNearbyPlayer(t *testing.T) {
+	s := newTestServer()
+	h := s.Handler()
+	one, two := register(t, h, "commonone"), register(t, h, "commontwo")
+	starter(t, h, one)
+	starter(t, h, two)
+	oneActivity := startAtPoint(t, h, one, "walking", 12, 77)
+	twoActivity := startAtPoint(t, h, two, "walking", 12, 77)
+	if err := s.AddSpawn(Spawn{ID: "common", Lat: 12, Lon: 77, Item: "trail-snack", Vetted: true, Capacity: 1, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, claim := range []struct{ token, activity string }{{one, oneActivity}, {two, twoActivity}} {
+		if rr := call(t, h, "POST", "/spawns/common/claim", claim.token, map[string]string{"activity_id": claim.activity}); rr.Code != 200 {
+			t.Fatalf("common spawn claim status=%d: %s", rr.Code, rr.Body.String())
+		}
+	}
+	for _, token := range []string{one, two} {
+		if rr := call(t, h, "POST", "/spawns/common/claim", token, map[string]string{"activity_id": map[string]string{one: oneActivity, two: twoActivity}[token]}); rr.Code != 409 {
+			t.Fatalf("duplicate common spawn claim status=%d", rr.Code)
 		}
 	}
 }

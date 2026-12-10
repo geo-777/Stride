@@ -46,6 +46,16 @@ internal data class CollectibleMarker(val rarity: CollectibleRarity, val locked:
         }, paint)
         canvas.drawPath(body, paint.apply { style = Paint.Style.STROKE; strokeWidth = 4f; strokeJoin = Paint.Join.ROUND })
         canvas.drawPath(body, paint.apply { style = Paint.Style.FILL; color = rarity.color })
+        val checkpoint = canvas.save()
+        canvas.clipPath(body)
+        paint.color = 0x35FFFFFF
+        canvas.drawOval(9f, 5f, 31f, 17f, paint)
+        paint.color = 0x55FFFFFF
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        canvas.drawPath(body, paint)
+        canvas.restoreToCount(checkpoint)
+        paint.style = Paint.Style.FILL
         paint.color = 0xFFFFFFFF.toInt()
         if (locked) {
             paint.style = Paint.Style.STROKE

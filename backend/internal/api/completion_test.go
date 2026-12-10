@@ -84,12 +84,15 @@ func TestBattleGuardHeavyEnergyAndActionHistory(t *testing.T) {
 	}
 
 	hpBefore := guarded.HP[second.ID]
+	attackerHPBefore := guarded.HP[first.ID]
 	attack := guarded.Snapshots[first.ID].Attack
 	defense := guarded.Snapshots[second.ID].Defense
 	wantDamage := attack - defense
 	if wantDamage < 1 {
 		wantDamage = 1
 	}
+	blocked := wantDamage - (wantDamage+1)/2
+	wantCounterDamage := blocked / 2
 	wantDamage = (wantDamage + 1) / 2
 	struck := decode[Battle](t, httptestRequest(t, h, http.MethodPost, "/battles/"+battle.ID+"/actions", one, map[string]string{"action": "strike"}, "duel-key-0003"))
 	if hpBefore-struck.HP[second.ID] != wantDamage {
@@ -98,11 +101,14 @@ func TestBattleGuardHeavyEnergyAndActionHistory(t *testing.T) {
 	if len(struck.Actions) != 3 || struck.Actions[2].Damage != wantDamage {
 		t.Fatalf("strike action not logged with damage: %+v", struck.Actions)
 	}
+	if struck.HP[first.ID] != attackerHPBefore-wantCounterDamage || struck.Actions[2].CounterDamage != wantCounterDamage {
+		t.Fatalf("guard did not counter for %d: HP=%d action=%+v", wantCounterDamage, struck.HP[first.ID], struck.Actions[2])
+	}
 
 	restarted := NewServer(secret)
 	restarted.SetStore(store)
 	persisted := decode[Battle](t, call(t, restarted.Handler(), http.MethodGet, "/battles/"+battle.ID, one, nil))
-	if len(persisted.Actions) != 3 || persisted.Actions[0].Action != "heavy" || persisted.Actions[2].Damage != wantDamage {
+	if len(persisted.Actions) != 3 || persisted.Actions[0].Action != "heavy" || persisted.Actions[2].Damage != wantDamage || persisted.Actions[2].CounterDamage != wantCounterDamage {
 		t.Fatalf("battle actions did not survive restart: %+v", persisted.Actions)
 	}
 }

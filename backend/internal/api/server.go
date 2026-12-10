@@ -93,6 +93,7 @@ type Spawn struct {
 	RequiredDistanceM int             `json:"required_distance_m"`
 	Capacity          int             `json:"capacity"`
 	Remaining         int             `json:"remaining"`
+	Limited           bool            `json:"limited,omitempty"`
 	ClaimedBy         map[string]bool `json:"-"`
 	demoOnly          bool
 }
@@ -111,10 +112,11 @@ type CombatSnapshot struct {
 	Loadout []string `json:"loadout"`
 }
 type BattleActionLog struct {
-	Turn     int    `json:"turn"`
-	PlayerID string `json:"player_id"`
-	Action   string `json:"action"`
-	Damage   int    `json:"damage"`
+	Turn          int    `json:"turn"`
+	PlayerID      string `json:"player_id"`
+	Action        string `json:"action"`
+	Damage        int    `json:"damage"`
+	CounterDamage int    `json:"counter_damage,omitempty"`
 }
 type Battle struct {
 	ID           string                    `json:"id"`
@@ -1203,7 +1205,7 @@ func (s *Server) nearby(c *gin.Context) {
 	now := time.Now()
 	activity := s.activeActivityLocked(user)
 	for _, spawn := range s.spawns {
-		if !s.spawnEnabledLocked(spawn) || !spawn.ExpiresAt.After(now) || spawn.Remaining < 1 || spawn.ClaimedBy[user] || (spawn.OwnerID != "" && spawn.OwnerID != user) || haversine(lat, lon, spawn.Lat, spawn.Lon) > s.spawnConfig.NearbyRadiusM {
+		if !s.spawnEnabledLocked(spawn) || !spawn.ExpiresAt.After(now) || (spawn.Remaining < 1 && (spawn.OwnerID != "" || spawn.Limited)) || spawn.ClaimedBy[user] || (spawn.OwnerID != "" && spawn.OwnerID != user) || haversine(lat, lon, spawn.Lat, spawn.Lon) > s.spawnConfig.NearbyRadiusM {
 			continue
 		}
 		reason, distance := s.collectionAvailabilityLocked(user, spawn, activity, now)
@@ -1250,7 +1252,7 @@ func (s *Server) claim(c *gin.Context) {
 		writeError(c, 409, "spawn expired")
 		return
 	}
-	if spawn.Remaining < 1 {
+	if spawn.Remaining < 1 && (spawn.OwnerID != "" || spawn.Limited) {
 		writeError(c, 409, "spawn has been claimed")
 		return
 	}
@@ -1283,7 +1285,9 @@ func (s *Server) claim(c *gin.Context) {
 		writeError(c, 409, "spawn item is not configured")
 		return
 	}
-	spawn.Remaining--
+	if spawn.OwnerID != "" || spawn.Limited {
+		spawn.Remaining--
+	}
 	spawn.ClaimedBy[user] = true
 	s.claims[user][spawn.ID] = true
 	s.inventory[user][spawn.Item]++
@@ -1628,12 +1632,21 @@ func (s *Server) battleAction(c *gin.Context) {
 	if user == b.PlayerOne {
 		target = b.PlayerTwo
 	}
+	counterDamage := 0
 	if damage > 0 {
 		damage -= b.Snapshots[target].Defense
 		if damage < 1 {
 			damage = 1
 		}
 		if b.Defending == target {
+			blocked := damage - (damage+1)/2
+			counterDamage = blocked / 2
+			if counterDamage > 0 {
+				b.HP[user] -= counterDamage
+				if b.HP[user] < 0 {
+					b.HP[user] = 0
+				}
+			}
 			damage = (damage + 1) / 2
 			b.Defending = ""
 		}
@@ -1643,13 +1656,15 @@ func (s *Server) battleAction(c *gin.Context) {
 		}
 		if b.HP[target] == 0 {
 			s.finishBattle(b, user, "knockout")
+		} else if b.HP[user] == 0 {
+			s.finishBattle(b, target, "counter")
 		}
 	}
 	b.Energy[user] -= cost
 	if b.Energy[user] < 5 {
 		b.Energy[user]++
 	}
-	b.Actions = append(b.Actions, BattleActionLog{Turn: b.Turn, PlayerID: user, Action: in.Action, Damage: damage})
+	b.Actions = append(b.Actions, BattleActionLog{Turn: b.Turn, PlayerID: user, Action: in.Action, Damage: damage, CounterDamage: counterDamage})
 	b.Turn++
 	s.appliedKeys[user]["battle:"+key] = true
 	if b.Status == "active" {

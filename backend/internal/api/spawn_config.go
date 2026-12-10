@@ -12,7 +12,7 @@ type SpawnConfig struct {
 	RunningMilestoneM int
 	CyclingMilestoneM int
 	ClaimRadiusM      float64
-	PersonalOffsetM   float64 // -1 selects half the claim radius.
+	PersonalOffsetM   float64 // -1 selects half the claim radius; 0 keeps the marker on the activity route.
 	NearbyRadiusM     float64
 	PersonalTTL       time.Duration
 }
@@ -20,7 +20,7 @@ type SpawnConfig struct {
 func DefaultSpawnConfig() SpawnConfig {
 	return SpawnConfig{
 		WalkingMilestoneM: 300, RunningMilestoneM: 500, CyclingMilestoneM: 1500,
-		ClaimRadiusM: 200, PersonalOffsetM: -1, NearbyRadiusM: 5000, PersonalTTL: time.Hour,
+		ClaimRadiusM: 200, PersonalOffsetM: 0, NearbyRadiusM: 5000, PersonalTTL: time.Hour,
 	}
 }
 

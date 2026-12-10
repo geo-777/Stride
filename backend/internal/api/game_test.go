@@ -32,7 +32,7 @@ func TestSpawnClaimIsAtomicAndRequiresOwnedActiveActivity(t *testing.T) {
 	starter(t, h, two)
 	oneActivity := startAtPoint(t, h, one, "walking", 12, 77)
 	twoActivity := startAtPoint(t, h, two, "walking", 12, 77)
-	spawn := Spawn{ID: "one-capacity", Lat: 12, Lon: 77, Item: "trail-snack", Capacity: 1, Vetted: true, ExpiresAt: time.Now().Add(time.Hour)}
+	spawn := Spawn{ID: "one-capacity", Lat: 12, Lon: 77, Item: "trail-snack", Capacity: 1, Limited: true, Vetted: true, ExpiresAt: time.Now().Add(time.Hour)}
 	if err := server.AddSpawn(spawn); err != nil {
 		t.Fatal(err)
 	}
