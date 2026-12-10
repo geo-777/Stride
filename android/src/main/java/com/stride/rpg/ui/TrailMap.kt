@@ -27,8 +27,6 @@ import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.MapLibreMapOptions
-import org.maplibre.android.ModuleProviderImpl
-import org.maplibre.android.http.HttpRequest
 import org.maplibre.android.module.http.HttpRequestImpl
 import okhttp3.Cache
 import okhttp3.OkHttpClient
@@ -182,7 +180,7 @@ private object StrideMapNetwork {
     @Synchronized
     fun configure(context: Context) {
         if (configured) return
-        val mapLibre = MapLibre.getInstance(context.applicationContext)
+        MapLibre.getInstance(context.applicationContext)
         val cache = Cache(File(context.cacheDir, "stride_map_http_cache"), 100L * 1024L * 1024L)
         val client = OkHttpClient.Builder()
             .cache(cache)
@@ -192,9 +190,7 @@ private object StrideMapNetwork {
                     .build())
             }
             .build()
-        mapLibre.moduleProvider = object : ModuleProviderImpl() {
-            override fun createHttpRequest(): HttpRequest = HttpRequestImpl().apply { setOkHttpClient(client) }
-        }
+        HttpRequestImpl.setOkHttpClient(client)
         configured = true
     }
 }

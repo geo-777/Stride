@@ -356,7 +356,7 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
             val latestExclusion = excludedSamples.maxByOrNull { it.sequence }
             db.delete("samples", "activity_id = ? AND sequence < ? AND EXISTS (SELECT 1 FROM sessions WHERE sessions.activity_id = samples.activity_id AND owner_user_id = ?)", arrayOf(activityId, nextSequence.toString(), owner))
             db.update("sessions", ContentValues().apply {
-                put("verified_distance_m", verifiedDistanceM); put("last_error", null); put("updated_at", System.currentTimeMillis())
+                put("verified_distance_m", verifiedDistanceM); putNull("last_error"); put("updated_at", System.currentTimeMillis())
                 latestExclusion?.let {
                     put("last_excluded_reason", it.reason)
                     put("last_excluded_sequence", it.sequence)
@@ -381,7 +381,7 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
         db.update("sessions", ContentValues().apply {
             put("status", "finished"); put("verified_distance_m", finish.activity.verifiedDistanceM)
             put("xp_awarded", finish.xpAwarded); put("user_xp", finish.user.xp); put("user_level", finish.user.level)
-            put("last_error", null); put("updated_at", System.currentTimeMillis())
+            putNull("last_error"); put("updated_at", System.currentTimeMillis())
         }, "activity_id = ? AND owner_user_id = ?", arrayOf(activityId, owner))
         pruneHistory(db, owner)
     }

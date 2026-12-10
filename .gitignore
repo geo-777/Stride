@@ -7,3 +7,5 @@ local.properties
 *.jks
 *.keystore
 backend/coverage.out
+.kotlin/
+.tmp-android/

@@ -39,7 +39,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SportsKabaddi
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.Trophy
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material3.Button
@@ -85,6 +85,7 @@ import com.stride.rpg.Destination
 import com.stride.rpg.StrideUiState
 import com.stride.rpg.StrideViewModel
 import com.stride.rpg.model.InventoryEntry
+import com.stride.rpg.model.NearbySpawn
 import com.stride.rpg.model.itemDisplayName
 import com.stride.rpg.model.xpProgress
 import com.stride.rpg.ui.theme.Canvas as CanvasColor
@@ -206,7 +207,7 @@ private fun TrailNavigation(selected: Destination, onSelect: (Destination) -> Un
         Triple(Destination.EXPLORE, "Trail", Icons.Rounded.Explore),
         Triple(Destination.COMPANION, "Pals", Icons.Rounded.Favorite),
         Triple(Destination.BATTLE, "Duel", Icons.Rounded.SportsKabaddi),
-        Triple(Destination.SOCIAL, "Crew", Icons.Rounded.Trophy),
+        Triple(Destination.SOCIAL, "Crew", Icons.Rounded.EmojiEvents),
     )
     NavigationBar(containerColor = Color.White) {
         entries.forEach { (destination, label, icon) ->
@@ -613,7 +614,7 @@ private fun CompanionScreen(state: StrideUiState, modifier: Modifier, viewModel:
             }
         }
         state.inventoryError?.let { error -> item { Text(error, color = Color(0xFFB3261E), fontSize = 12.sp) } }
-        if (state.inventoryLoading && state.inventory.isEmpty()) item { CircularProgressIndicator(color = LeafDeep, modifier = Modifier.align(Alignment.CenterHorizontally)) }
+        if (state.inventoryLoading && state.inventory.isEmpty()) item { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = LeafDeep) } }
         if (!state.inventoryLoading && state.inventory.isEmpty()) item {
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Text("Your pack is empty. A verified outing can bring home a snack or card.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
