@@ -1,13 +1,31 @@
 # Stride
 
-Stride is a native Android fitness RPG built for a hackathon. Walk, run, or cycle to discover collectibles, level up an animal companion, and challenge friends to turn-based battles. A short outing gives players a goal beyond logging distance.
+Stride turns everyday walks, runs, and bike rides into progress for an animal companion. In this Android fitness RPG, players discover collectibles along their route, use what they find to build a companion's abilities, and bring those abilities into turn-based battles with friends.
 
-## How it works
+## Why Stride?
+
+A fitness log tells you how far you went. Stride gives you a reason to take the next short walk. Rewards unlock at distance milestones, so a walk at your own pace can still earn something you can use. Personal finds appear near each player's route, which lets people who exercise together make progress independently.
+
+## What players do
 
 1. **Choose a companion.** Create an account and pick Moss the fox, Bramble the bear, or Pip the wolf.
 2. **Record a trail.** Start a walk, run, or ride in **Trail**. Follow your route on the map and see both GPS distance and server-verified distance.
-3. **Collect and progress.** Verified distance unlocks personal finds. Stop within a marker's claim radius to collect it. Feed your companion, equip armour and moves, or spend duplicate cards on upgrades.
-4. **Play with friends.** Opt in to appear as an approximate pin to other nearby active players. Add friends, compare fitness and combat leaderboards, and challenge friends to battles. Only you can view your exact routes.
+3. **Collect and grow.** Verified distance unlocks personal finds. Stop within a marker's claim radius to collect it. Feed your companion a Berry Bun for XP, equip armour and moves, or spend duplicate cards on upgrades.
+4. **Play with friends.** Challenge a friend to a turn-based battle or compare progress on the fitness and combat leaderboards. Nearby map sharing is opt-in and shows approximate positions during active trails. Exact routes are visible only to their owners.
+
+## See it in action
+
+Use two phones with separate accounts. Start a walk on each phone and enable **Trail → Players nearby** to see each other's approximate positions. Once a Berry Bun appears, stop within range, claim it, and feed it to your companion. Add each other as friends, then start a battle to see how companion levels, armour, and equipped moves affect play. [Demo script](docs/demo.md)
+
+The showcase preset gives each player a private Berry Bun after their first usable GPS fix. More berries unlock every **20 m walking**, **25 m running**, or **50 m cycling**. Finds appear within 15 m of a usable fix and require no venue-specific marker setup. To enable the preset, deploy the current backend revision with `SHOWCASE_ENABLED=true` and start new trails. [Hosted setup](backend/README.md#hosted-hackathon-showcase)
+
+## How it's built
+
+| Component | What it does |
+| --- | --- |
+| [Android](android/README.md) | Kotlin, Jetpack Compose, and MapLibre. A foreground service records GPS and motion samples, and a SQLite queue retries uploads after interruptions. |
+| [Backend](backend/README.md) | A Go and Gin REST API checks GPS and motion samples for plausible distance and has the final say on rewards, claims, inventory, and battle outcomes. |
+| PostgreSQL | Stores accounts, activities, and game state. The current implementation serializes updates to a single versioned record, which limits throughput as usage grows. |
 
 ## Build and install Android
 
@@ -32,20 +50,6 @@ go run ./cmd/api
 ```
 
 The API applies its state-store migration at startup. Check it with `curl -fsS http://localhost:8080/healthz`. Keep database credentials and signing secrets outside Git. See the [backend guide](backend/README.md) for configuration and API routes.
-
-## Hackathon showcase
-
-Deploy the current backend revision with `SHOWCASE_ENABLED=true`. Each player gets a private Berry Bun after their first usable GPS fix while recording. More berries unlock after every **20 m walking**, **25 m running**, or **50 m cycling**. The preset puts finds within 15 m of a usable fix and works without a public spawn seed file.
-
-For a two-phone demo, use separate accounts, enable sharing under **Trail → Players nearby** on both phones, and start new trails. Stop to claim a berry, then open the inventory to feed your companion. Players within 2 km can see one another once their recent, accurate fixes sync. [Hosted setup](backend/README.md#hosted-hackathon-showcase) · [Demo script](docs/demo.md)
-
-## Architecture
-
-| Component | What it does |
-| --- | --- |
-| [Android](android/README.md) | Kotlin, Jetpack Compose, and MapLibre. A foreground service records GPS and motion samples, and an app-private SQLite queue retries uploads after interruptions. |
-| [Backend](backend/README.md) | Go and Gin REST API. Validates recorded distance and owns XP, collectibles, inventory, leaderboards, and battle results. |
-| PostgreSQL | Persists game state in a versioned JSONB record. A row lock serializes updates across API instances. This design suits the MVP and limits throughput as usage grows. |
 
 ## Tests and project status
 
