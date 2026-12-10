@@ -1,6 +1,8 @@
 # Stride
 
 Stride turns everyday walks, runs, and bike rides into progress for an animal companion. In this Android fitness RPG, players discover collectibles along their route, use what they find to build a companion's abilities, and bring those abilities into turn-based battles with friends.
+<br>
+[DEMO](https://drive.google.com/file/d/1mZOdtUSqKds8rOAdU78htD_53t1ByaLN/view?usp=drivesdk)
 
 ## Why Stride?
 
