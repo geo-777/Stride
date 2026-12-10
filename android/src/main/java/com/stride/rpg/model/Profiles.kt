@@ -1,6 +1,6 @@
 package com.stride.rpg.model
 
-data class UserProfile(val id: String, val username: String, val xp: Int, val level: Int)
+data class UserProfile(val id: String, val username: String, val xp: Int, val level: Int, val shareNearby: Boolean = false)
 data class CharacterProfile(
     val type: String?,
     val level: Int,
@@ -35,6 +35,7 @@ data class NearbyFinds(
     val remainingDistanceM: Int?,
 )
 data class FriendProfile(val id: String, val username: String, val level: Int)
+data class NearbyPlayer(val id: String, val username: String, val level: Int, val latitude: Double, val longitude: Double, val distanceM: Int)
 data class FriendDirectory(val friends: List<FriendProfile>, val pendingReceived: List<FriendProfile>, val pendingSent: List<FriendProfile> = emptyList())
 data class LeaderboardRow(val id: String, val username: String, val level: Int, val rank: Int, val score: Int)
 data class BattleState(

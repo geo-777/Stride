@@ -15,6 +15,7 @@ import com.stride.rpg.model.ActivitySummary
 import com.stride.rpg.model.WeeklyActivityStats
 import com.stride.rpg.model.InventoryEntry
 import com.stride.rpg.model.NearbySpawn
+import com.stride.rpg.model.NearbyPlayer
 import com.stride.rpg.model.BattleState
 import com.stride.rpg.model.FriendDirectory
 import com.stride.rpg.model.FriendProfile
@@ -121,6 +122,7 @@ data class StrideUiState(
     val nearbySpawns: List<NearbySpawn> = emptyList(),
     val nearbyLoading: Boolean = false,
     val nearbyError: String? = null,
+    val nearbyPlayers: List<NearbyPlayer> = emptyList(),
     val claimBusy: Boolean = false,
     val claimError: String? = null,
     val nextMilestoneDistanceM: Int? = null,
@@ -317,7 +319,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 throw storeError
             }
             mutableState.update {
-                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", excludedRewardReason = null, routePoints = emptyList(), selectedHistoryActivityId = null, routeLoading = false, lastLatitude = null, lastLongitude = null, localDistanceM = 0, verifiedDistanceM = 0, pendingSamples = 0, nearbySpawns = emptyList(), nearbyLoading = false, nearbyError = null, nextMilestoneDistanceM = null, remainingDistanceM = null, claimCandidate = null, toastMessage = "Activity started · move at your own pace")
+                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", excludedRewardReason = null, routePoints = emptyList(), selectedHistoryActivityId = null, routeLoading = false, lastLatitude = null, lastLongitude = null, localDistanceM = 0, verifiedDistanceM = 0, pendingSamples = 0, nearbySpawns = emptyList(), nearbyPlayers = emptyList(), nearbyLoading = false, nearbyError = null, nextMilestoneDistanceM = null, remainingDistanceM = null, claimCandidate = null, toastMessage = "Activity started · move at your own pace")
             }
             try {
                 ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_START, record.id)
@@ -419,7 +421,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             if (session.status == "finished") {
                 nearbyJob?.cancel()
                 mutableState.update {
-                    it.copy(nearbySpawns = emptyList(), nearbyLoading = false, nearbyError = null,
+                    it.copy(nearbySpawns = emptyList(), nearbyPlayers = emptyList(), nearbyLoading = false, nearbyError = null,
                         claimCandidate = null, claimError = null, remainingDistanceM = null, nextMilestoneDistanceM = null)
                 }
                 if (!wasFinished) refreshActivityData()
@@ -643,6 +645,10 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                             state.copy(nearbyError = error.userMessage())
                         } else state
                     } }
+                apiCall { repository.nearbyPlayers(token, latitude, longitude) }
+                    .onSuccess { players -> mutableState.update { state ->
+                        if (state.activityId == id && state.activityStatus == "active") state.copy(nearbyPlayers = players) else state
+                    } }
             } finally {
                 if (sessionEpoch == epoch) mutableState.update { state ->
                     if (state.activityId == id) state.copy(nearbyLoading = false) else state
@@ -722,6 +728,13 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     fun requestFriend(userId: String) = socialMutation { token -> repository.requestFriend(token, userId) }
     fun acceptFriend(userId: String) = socialMutation { token -> repository.acceptFriend(token, userId) }
     fun rejectFriend(userId: String) = socialMutation { token -> repository.rejectFriend(token, userId) }
+
+    fun setNearbyVisibility(enabled: Boolean) = viewModelScope.launch {
+        val token = repository.restoreToken() ?: return@launch
+        apiCall { repository.setNearbyVisibility(token, enabled) }
+            .onSuccess { visible -> mutableState.update { state -> state.copy(user = state.user?.copy(shareNearby = visible), toastMessage = if (visible) "Nearby visibility on · position is approximate" else "Nearby visibility off") } }
+            .onFailure { error -> if (!expireSession(error)) mutableState.update { it.copy(socialError = error.userMessage()) } }
+    }
 
     private fun socialMutation(action: suspend (String) -> Unit) = viewModelScope.launch {
         val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(socialError = "Please sign in again.") }

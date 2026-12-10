@@ -10,6 +10,7 @@ import com.stride.rpg.model.BattleState
 import com.stride.rpg.model.BattleSnapshot
 import com.stride.rpg.model.FriendDirectory
 import com.stride.rpg.model.FriendProfile
+import com.stride.rpg.model.NearbyPlayer
 import com.stride.rpg.model.LeaderboardRow
 import com.stride.rpg.model.UserProfile
 import com.stride.rpg.model.StarterType
@@ -65,6 +66,8 @@ interface StrideRepository {
     suspend fun clearToken()
     suspend fun authenticate(username: String, password: String, register: Boolean): Session
     suspend fun currentUser(token: String): UserProfile
+    suspend fun setNearbyVisibility(token: String, enabled: Boolean): Boolean
+    suspend fun nearbyPlayers(token: String, latitude: Double, longitude: Double): List<NearbyPlayer>
     suspend fun currentCharacter(token: String): CharacterProfile
     suspend fun chooseStarter(token: String, type: String): CharacterProfile
     suspend fun starterTypes(token: String): List<StarterType>
@@ -127,7 +130,19 @@ class HttpStrideRepository(
             username = json.getString("username"),
             xp = json.optInt("xp", 0),
             level = json.optInt("level", 0),
+            shareNearby = json.optBoolean("share_nearby"),
         )
+    }
+
+    override suspend fun setNearbyVisibility(token: String, enabled: Boolean): Boolean =
+        request("POST", "/users/nearby-visibility", JSONObject().put("enabled", enabled), token).optBoolean("share_nearby")
+
+    override suspend fun nearbyPlayers(token: String, latitude: Double, longitude: Double): List<NearbyPlayer> {
+        val rows = request("GET", "/players/nearby?latitude=$latitude&longitude=$longitude", token = token).optJSONArray("players") ?: JSONArray()
+        return buildList { for (index in 0 until rows.length()) {
+            val row = rows.getJSONObject(index)
+            add(NearbyPlayer(row.getString("id"), row.getString("username"), row.optInt("level"), row.getDouble("latitude"), row.getDouble("longitude"), row.optInt("distance_m")))
+        } }
     }
 
     override suspend fun currentCharacter(token: String): CharacterProfile {

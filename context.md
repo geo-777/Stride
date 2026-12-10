@@ -45,7 +45,7 @@ A native Android, location-based multiplayer fitness RPG that combines Strava-st
 - Optional evolution stages visually represent progress.
 
 ### Social and combat
-- Search users, send/accept friend requests, see friend profiles and challenge friends.
+- Search users, send/accept friend requests, see friend profiles, discover nearby players who opted into coarse location sharing, and challenge friends.
 - Separate fitness and combat leaderboards; optionally show personal-goal consistency rankings.
 - Server-authoritative turn-based 1v1 combat for MVP; moves consume energy, inflict damage or defend. Snapshot loadouts at battle start.
 - Contested spawns: MVP uses atomic limited-capacity claims. Future mode uses activity qualification followed by balanced combat, not fastest arrival.
@@ -152,6 +152,8 @@ Constraints: unique usernames; one starter per user for MVP; unique activity sam
 | POST | /activities/:id/finish | Finalize activity |
 | GET | /activities | Activity history |
 | GET | /spawns/nearby | Eligible/locked nearby items |
+| GET | /players/nearby | Nearby players who opted into coarse active location sharing |
+| POST | /users/nearby-visibility | Enable or disable approximate map presence |
 | POST | /spawns/:id/claim | Claim collectible |
 | GET | /inventory | Inventory |
 | POST | /inventory/:id/upgrade | Spend duplicate cards |
@@ -184,7 +186,7 @@ Finalize request/response schemas, auth, pagination, error codes, units and idem
 **P2:** visual evolution, quests, virtual expeditions, raids, skill trees, trading, guilds, ranked matchmaking, crafting and AR. Do not let P2 block the core loop.
 
 ## Privacy, safety and reliability
-- Request permissions in context; explain why location and activity recognition are required. Do not expose live locations to friends or strangers.
+- Request permissions in context; explain why location and activity recognition are required. Keep exact routes private; show an approximate active location only when the player explicitly opts in, and expire it when the activity or fresh location ends.
 - Choose public areas for shared spawns. Markers do not require an exact visit, so players can stop and claim from a footpath. Avoid speed-based races to collectibles.
 - Store only necessary telemetry; protect access, define retention/deletion and hide sensitive route endpoints from shared activities.
 - Avoid unlimited competitive rewards, punitive streak loss or character deterioration on rest days. Offer personalized goals and alternative activity modes.

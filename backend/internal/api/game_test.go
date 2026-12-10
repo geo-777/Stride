@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -321,5 +322,53 @@ func TestFriendSearchAndLeaderboardArePrivacySafe(t *testing.T) {
 	board := call(t, h, "GET", "/leaderboards?scope=friends", one, nil)
 	if !strings.Contains(board.Body.String(), "privacytwo") || strings.Contains(board.Body.String(), "latitude") {
 		t.Fatalf("leaderboard privacy/visibility incorrect: %s", board.Body.String())
+	}
+}
+
+func TestNearbyPlayersAreOptInFreshAndApproximate(t *testing.T) {
+	server := newTestServer()
+	h := server.Handler()
+	viewer, runner := register(t, h, "nearviewer"), register(t, h, "nearrunner")
+	starter(t, h, viewer)
+	starter(t, h, runner)
+	startAtPoint(t, h, viewer, "walking", 12.0014, 77.0014)
+	startAtPoint(t, h, runner, "walking", 12.0014, 77.0014)
+	query := "/players/nearby?latitude=12.0014&longitude=77.0014"
+	if rr := call(t, h, "GET", "/players/nearby?latitude=13&longitude=77", viewer, nil); rr.Code != 409 {
+		t.Fatalf("presence query outside caller location status=%d", rr.Code)
+	}
+	if rr := call(t, h, "GET", query, viewer, nil); rr.Code != 200 || strings.Contains(rr.Body.String(), "nearrunner") {
+		t.Fatalf("non-opted-in runner visible: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := call(t, h, "POST", "/users/nearby-visibility", runner, map[string]bool{"enabled": true}); rr.Code != 200 {
+		t.Fatalf("enable presence status=%d: %s", rr.Code, rr.Body.String())
+	}
+	persisted, err := server.snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.restore(persisted); err != nil {
+		t.Fatal(err)
+	}
+	listing := call(t, h, "GET", query, viewer, nil)
+	var response struct {
+		Players []struct {
+			Username  string  `json:"username"`
+			Latitude  float64 `json:"latitude"`
+			Longitude float64 `json:"longitude"`
+		} `json:"players"`
+	}
+	if err := json.Unmarshal(listing.Body.Bytes(), &response); err != nil || len(response.Players) != 1 {
+		t.Fatalf("opted-in runner missing: %s (%v)", listing.Body.String(), err)
+	}
+	player := response.Players[0]
+	if player.Username != "nearrunner" || player.Latitude != 12.002 || player.Longitude != 77.002 || (player.Latitude == 12.0014 && player.Longitude == 77.0014) {
+		t.Fatalf("presence was not coarsened: %+v", player)
+	}
+	if rr := call(t, h, "POST", "/users/nearby-visibility", runner, map[string]bool{"enabled": false}); rr.Code != 200 {
+		t.Fatalf("disable presence status=%d", rr.Code)
+	}
+	if rr := call(t, h, "GET", query, viewer, nil); strings.Contains(rr.Body.String(), "nearrunner") {
+		t.Fatalf("disabled runner remained visible: %s", rr.Body.String())
 	}
 }

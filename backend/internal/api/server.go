@@ -31,7 +31,8 @@ type User struct {
 type userRecord struct {
 	User
 	passwordHash []byte
-	CombatRating int `json:"combat_rating"`
+	CombatRating int  `json:"combat_rating"`
+	ShareNearby  bool `json:"share_nearby"`
 	demo         bool
 }
 type Activity struct {
@@ -212,6 +213,8 @@ func (s *Server) Handler() http.Handler {
 	protected.Use(s.persistence())
 	protected.Use(s.authenticate())
 	protected.GET("/users/me", s.me)
+	protected.POST("/users/nearby-visibility", s.setNearbyVisibility)
+	protected.GET("/players/nearby", s.nearbyPlayers)
 	protected.GET("/users/:id", s.publicProfile)
 	protected.POST("/characters/select", s.selectCharacter)
 	protected.GET("/characters/types", s.characterTypes)
@@ -422,7 +425,66 @@ func uid(c *gin.Context) string { v, _ := c.Get("uid"); return v.(string) }
 func (s *Server) me(c *gin.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c.JSON(200, s.users[uid(c)].User)
+	user := s.users[uid(c)]
+	c.JSON(200, gin.H{"id": user.ID, "username": user.Username, "xp": user.XP, "level": user.Level, "share_nearby": user.ShareNearby})
+}
+func (s *Server) setNearbyVisibility(c *gin.Context) {
+	var in struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if c.ShouldBindJSON(&in) != nil || in.Enabled == nil {
+		writeError(c, 400, "enabled is required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.users[uid(c)]
+	user.ShareNearby = *in.Enabled
+	c.JSON(200, gin.H{"share_nearby": user.ShareNearby})
+}
+
+func (s *Server) nearbyPlayers(c *gin.Context) {
+	lat, err := strconv.ParseFloat(c.Query("latitude"), 64)
+	if err != nil || math.IsNaN(lat) || math.IsInf(lat, 0) || lat < -90 || lat > 90 {
+		writeError(c, 400, "valid latitude and longitude are required")
+		return
+	}
+	lon, err := strconv.ParseFloat(c.Query("longitude"), 64)
+	if err != nil || math.IsNaN(lon) || math.IsInf(lon, 0) || lon < -180 || lon > 180 {
+		writeError(c, 400, "valid latitude and longitude are required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	viewer := s.activeActivityLocked(uid(c))
+	if viewer == nil || viewer.LastAt.IsZero() || now.Sub(viewer.LastAt) > 2*time.Minute || viewer.LastAccuracyM > 50 || haversine(lat, lon, viewer.LastLat, viewer.LastLon) > 100 {
+		writeError(c, 409, "a fresh accurate location from your active activity is required")
+		return
+	}
+	players := []gin.H{}
+	for userID, user := range s.users {
+		if userID == uid(c) || !user.ShareNearby {
+			continue
+		}
+		activity := s.activeActivityLocked(userID)
+		if activity == nil || activity.LastAt.IsZero() || now.Sub(activity.LastAt) > 2*time.Minute || activity.LastAccuracyM > 50 {
+			continue
+		}
+		distance := haversine(lat, lon, activity.LastLat, activity.LastLon)
+		if distance > 2000 {
+			continue
+		}
+		// Shared map pins use a roughly 200 m grid so route fixes are never exposed.
+		players = append(players, gin.H{"id": user.ID, "username": user.Username, "level": user.Level,
+			"latitude": math.Round(activity.LastLat*500) / 500, "longitude": math.Round(activity.LastLon*500) / 500,
+			"distance_m": int(math.Round(distance/100) * 100)})
+	}
+	sort.Slice(players, func(i, j int) bool { return players[i]["distance_m"].(int) < players[j]["distance_m"].(int) })
+	if len(players) > 30 {
+		players = players[:30]
+	}
+	c.JSON(200, gin.H{"players": players})
 }
 func (s *Server) publicProfile(c *gin.Context) {
 	s.mu.Lock()

@@ -29,6 +29,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.stride.rpg.data.ActivitySample
 import com.stride.rpg.model.NearbySpawn
+import com.stride.rpg.model.NearbyPlayer
 import com.stride.rpg.model.itemDisplayName
 import org.maplibre.android.MapLibre
 import org.maplibre.android.annotations.Marker
@@ -64,6 +65,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun TrailMap(
     route: List<ActivitySample>,
     spawns: List<NearbySpawn>,
+    players: List<NearbyPlayer>,
     currentLatitude: Double?,
     currentLongitude: Double?,
     styleUrl: String,
@@ -76,7 +78,7 @@ internal fun TrailMap(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val controller = remember(context, lifecycle, styleUrl) { TrailMapController(context, lifecycle, styleUrl, onSpawnSelected) }
     SideEffect {
-        controller.update(route, spawns, currentLatitude, currentLongitude, routeKey, live, onSpawnSelected)
+        controller.update(route, spawns, players, currentLatitude, currentLongitude, routeKey, live, onSpawnSelected)
         controller.render()
     }
 
@@ -131,6 +133,7 @@ private class TrailMapController(
     private var resumed = false
     private var route: List<ActivitySample> = emptyList()
     private var spawns: List<NearbySpawn> = emptyList()
+    private var players: List<NearbyPlayer> = emptyList()
     private var latitude: Double? = null
     private var longitude: Double? = null
     private var onSpawnSelected: (String) -> Unit = onSpawnSelected
@@ -140,7 +143,9 @@ private class TrailMapController(
     private var routeCoordinates = emptyList<LatLng>()
     private var routeLine: Polyline? = null
     private var renderedSpawns = emptyList<SpawnAnnotation>()
+    private var renderedPlayers = emptyList<NearbyPlayer>()
     private var collectibleMarkers = emptyList<Marker>()
+    private var playerMarkers = emptyList<Marker>()
     private var renderedPoint: MapPoint? = null
 
     private data class SpawnAnnotation(
@@ -161,7 +166,9 @@ private class TrailMapController(
             routeCoordinates = emptyList()
             routeLine = null
             renderedSpawns = emptyList()
+            renderedPlayers = emptyList()
             collectibleMarkers = emptyList()
+            playerMarkers = emptyList()
             renderedPoint = null
             view.doOnLayout { render() }
             view.onCreate(null)
@@ -203,11 +210,12 @@ private class TrailMapController(
         }
     }
 
-    fun update(route: List<ActivitySample>, spawns: List<NearbySpawn>, latitude: Double?, longitude: Double?, routeKey: String, live: Boolean, onSpawnSelected: (String) -> Unit) {
+    fun update(route: List<ActivitySample>, spawns: List<NearbySpawn>, players: List<NearbyPlayer>, latitude: Double?, longitude: Double?, routeKey: String, live: Boolean, onSpawnSelected: (String) -> Unit) {
         camera.select(routeKey)
         this.live = live
         this.route = route
         this.spawns = spawns
+        this.players = players
         this.latitude = latitude
         this.longitude = longitude
         this.onSpawnSelected = onSpawnSelected
@@ -254,6 +262,15 @@ private class TrailMapController(
                     .icon(icon).title(itemDisplayName(annotation.item)).snippet(annotation.id)
             })
             renderedSpawns = spawnAnnotations
+        }
+        val playerAnnotations = players.sortedBy { it.id }
+        if (renderedPlayers != playerAnnotations) {
+            currentMap.removeAnnotations(playerMarkers)
+            playerMarkers = currentMap.addMarkers(playerAnnotations.map { player ->
+                MarkerOptions().position(LatLng(player.latitude, player.longitude))
+                    .title("${player.username} · Level ${player.level} · about ${player.distanceM} m away")
+            })
+            renderedPlayers = playerAnnotations
         }
         val target = if (live) point else routeCoordinates.lastOrNull()?.let { MapPoint(it.latitude, it.longitude) }
         val view = mapView ?: return

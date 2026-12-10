@@ -58,6 +58,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -430,10 +431,11 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
         item {
             Text("THE NEIGHBORHOOD", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.3.sp)
             Text("Choose your kind of trail", color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Black)
-            Text("Location is used only while you record. Your live route is private.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+            Text("Your exact route stays private. Nearby map visibility is optional and approximate.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
         item { TrailMapCard(state, viewModel) }
         if (state.selectedHistoryActivityId == null) {
+            item { NearbyPlayersPanel(state, viewModel) }
             item { NearbyFindsStatus(state, viewModel::refreshNearbySpawns) }
         }
         item {
@@ -672,6 +674,7 @@ private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
         TrailMap(
             route = state.routePoints,
             spawns = if (state.selectedHistoryActivityId == null) state.nearbySpawns else emptyList(),
+            players = if (state.selectedHistoryActivityId == null) state.nearbyPlayers else emptyList(),
             currentLatitude = if (state.selectedHistoryActivityId == null) state.lastLatitude else null,
             currentLongitude = if (state.selectedHistoryActivityId == null) state.lastLongitude else null,
             styleUrl = com.stride.rpg.BuildConfig.MAP_STYLE_URL,
@@ -689,7 +692,7 @@ private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
             Text("Report a map issue", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { uriHandler.openUri("https://www.openstreetmap.org/fixthemap") })
         }
         val legend = if (state.selectedHistoryActivityId == null) {
-            "Blue dot: your location · Shaped pins: collectibles · Lock: requirements"
+            "Blue dot: you · Green pins: nearby players · Shaped pins: collectibles"
         } else {
             "Green line: recorded route"
         }
@@ -713,6 +716,48 @@ private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
             Column(Modifier.fillMaxWidth().padding(8.dp)) {
                 mapContent(Modifier.fillMaxWidth())
                 mapDetails()
+            }
+        }
+    }
+}
+
+@Composable
+private fun NearbyPlayersPanel(state: StrideUiState, viewModel: StrideViewModel) {
+    val user = state.user
+    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("PLAYERS NEARBY", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                    Text("Meet your trail neighbors", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                }
+                Switch(checked = user?.shareNearby == true, onCheckedChange = viewModel::setNearbyVisibility, enabled = user != null)
+            }
+            Text("When enabled, your position is shared as an approximate map pin while you record. You can turn this off anytime.", color = Muted, fontSize = 11.sp)
+            if (state.activityStatus != "active") {
+                Text("Start recording to find nearby players.", color = Muted, fontSize = 12.sp)
+            } else if (state.nearbyPlayers.isEmpty()) {
+                Text("No visible players nearby right now.", color = Muted, fontSize = 12.sp)
+            } else state.nearbyPlayers.forEach { person ->
+                val friend = state.friends.friends.any { it.id == person.id }
+                val sent = state.friends.pendingSent.any { it.id == person.id }
+                val received = state.friends.pendingReceived.any { it.id == person.id }
+                Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(36.dp).clip(CircleShape).background(Sky.copy(alpha = .16f)), contentAlignment = Alignment.Center) {
+                        Text(person.username.take(1).uppercase(), color = LeafDeep, fontWeight = FontWeight.Black)
+                    }
+                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                        Text(person.username, color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("Level ${person.level} · about ${person.distanceM} m away", color = Muted, fontSize = 10.sp)
+                    }
+                    if (friend) {
+                        Button(onClick = { viewModel.createBattle(person.id) }, enabled = !state.battleBusy, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("CHALLENGE", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                    } else {
+                        OutlinedButton(onClick = { if (received) viewModel.acceptFriend(person.id) else if (!sent) viewModel.requestFriend(person.id) }, enabled = !sent) {
+                            Text(if (received) "ACCEPT" else if (sent) "SENT" else "ADD", fontSize = 9.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1067,7 +1112,7 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF1CD))) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Favorite, null, tint = Coral)
-                    Text("  Your exact route and live location are not shown to friends on this screen.", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("  Exact routes stay private. Approximate nearby visibility is opt-in while recording.", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
