@@ -76,6 +76,13 @@ func main() {
 
 func spawnConfig() (api.SpawnConfig, error) {
 	cfg := api.DefaultSpawnConfig()
+	switch os.Getenv("SHOWCASE_ENABLED") {
+	case "true":
+		cfg = api.ShowcaseSpawnConfig()
+	case "", "false":
+	default:
+		return cfg, fmt.Errorf("SHOWCASE_ENABLED must be true or false")
+	}
 	for _, setting := range []struct {
 		key string
 		dst *int

@@ -266,9 +266,9 @@ private class TrailMapController(
         val playerAnnotations = players.sortedBy { it.id }
         if (renderedPlayers != playerAnnotations) {
             currentMap.removeAnnotations(playerMarkers)
-            playerMarkers = currentMap.addMarkers(playerAnnotations.map { player ->
-                MarkerOptions().position(LatLng(player.latitude, player.longitude))
-                    .title("${player.username} · Level ${player.level} · about ${player.distanceM} m away")
+            playerMarkers = currentMap.addMarkers(playerAnnotations.groupBy { MapPoint(it.latitude, it.longitude) }.map { (point, group) ->
+                val title = if (group.size == 1) "${group[0].username} · Level ${group[0].level}" else "${group.size} nearby players"
+                MarkerOptions().position(LatLng(point.latitude, point.longitude)).title(title)
             })
             renderedPlayers = playerAnnotations
         }

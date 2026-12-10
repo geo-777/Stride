@@ -30,6 +30,12 @@ Edit [config/mvp.env](config/mvp.env), then restart with `make run-demo` from th
 
 On the USB test build, sign in to the demo account and start an activity in **Trail**. After the first usable fix syncs, the demo find appears automatically. Stay within the claim radius and wait for GPS to confirm that you have stopped. Tap the marker or its card, then **Claim find**. Start a new activity to show the flow again.
 
+## Hosted hackathon showcase
+
+On Render, set `SHOWCASE_ENABLED=true` and redeploy. Leave `DEMO_ENABLED` and `SPAWN_SEED_FILE` unset. Every player gets their own Berry Bun after their first fresh, accurate GPS fix while recording. Further berries unlock every 20 m walking, 25 m running, or 50 m cycling. Finds are placed within 15 m of a usable fix, can be claimed after stopping, and require no venue seed file. Individual distance and placement settings above can override the preset. Start a new trail after redeploying to pick up the new milestone distances.
+
+For a two-phone demo, sign in with separate accounts, turn on approximate visibility under **Trail → Players nearby** on each phone, and start recording. Players within 2 km with a recent accurate fix appear on the map as approximate pins. Players in the same map grid share a pin and each appears in the list.
+
 ## Tests
 
 Run backend tests only with `go test ./...`; `go test -race ./...` checks concurrent claims and state access. Set `STRIDE_TEST_DATABASE_URL` to run the optional isolated PostgreSQL integration test. The suite covers authentication, authorization, activity sequencing/reward dedupe, pause/resume, concurrent spawn claims, inventory upgrades, social privacy, battle actions, and state restoration.

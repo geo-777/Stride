@@ -82,6 +82,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -731,13 +733,20 @@ private fun NearbyPlayersPanel(state: StrideUiState, viewModel: StrideViewModel)
                     Text("PLAYERS NEARBY", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                     Text("Meet your trail neighbors", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
                 }
-                Switch(checked = user?.shareNearby == true, onCheckedChange = viewModel::setNearbyVisibility, enabled = user != null)
+                Switch(
+                    checked = user?.shareNearby == true,
+                    onCheckedChange = viewModel::setNearbyVisibility,
+                    enabled = user != null,
+                    modifier = Modifier.semantics { contentDescription = "Share approximate position with nearby players" },
+                )
             }
             Text("When enabled, your position is shared as an approximate map pin while you record. You can turn this off anytime.", color = Muted, fontSize = 11.sp)
             if (state.activityStatus != "active") {
                 Text("Start recording to find nearby players.", color = Muted, fontSize = 12.sp)
+            } else if (state.nearbyPlayersError != null) {
+                Text(state.nearbyPlayersError, color = Muted, fontSize = 12.sp)
             } else if (state.nearbyPlayers.isEmpty()) {
-                Text("No visible players nearby right now.", color = Muted, fontSize = 12.sp)
+                Text("Nearby players appear here when they enable sharing and start recording.", color = Muted, fontSize = 12.sp)
             } else state.nearbyPlayers.forEach { person ->
                 val friend = state.friends.friends.any { it.id == person.id }
                 val sent = state.friends.pendingSent.any { it.id == person.id }

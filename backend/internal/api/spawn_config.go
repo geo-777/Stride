@@ -8,6 +8,7 @@ import (
 // SpawnConfig controls how far an activity travels between personal finds, where
 // finds appear, and when players can see or collect them.
 type SpawnConfig struct {
+	Showcase          bool
 	WalkingMilestoneM int
 	RunningMilestoneM int
 	CyclingMilestoneM int
@@ -15,6 +16,18 @@ type SpawnConfig struct {
 	PersonalOffsetM   float64 // -1 selects half the claim radius; 0 keeps the marker on the activity route.
 	NearbyRadiusM     float64
 	PersonalTTL       time.Duration
+}
+
+// ShowcaseSpawnConfig enables short, berry-only trails for the event.
+func ShowcaseSpawnConfig() SpawnConfig {
+	config := DefaultSpawnConfig()
+	config.Showcase = true
+	config.WalkingMilestoneM = 20
+	config.RunningMilestoneM = 25
+	config.CyclingMilestoneM = 50
+	config.PersonalOffsetM = 15
+	config.PersonalTTL = 30 * time.Minute
+	return config
 }
 
 func DefaultSpawnConfig() SpawnConfig {

@@ -34,10 +34,11 @@ type persistedActivity struct {
 	StationarySince       time.Time     `json:"stationary_since"`
 }
 type persistedSpawn struct {
-	Record    Spawn           `json:"record"`
-	ClaimedBy map[string]bool `json:"claimed_by"`
-	OwnerID   string          `json:"owner_id"`
-	DemoOnly  bool            `json:"demo_only,omitempty"`
+	Record       Spawn           `json:"record"`
+	ClaimedBy    map[string]bool `json:"claimed_by"`
+	OwnerID      string          `json:"owner_id"`
+	DemoOnly     bool            `json:"demo_only,omitempty"`
+	ShowcaseOnly bool            `json:"showcase_only,omitempty"`
 }
 type persistedBattle struct {
 	Record    Battle `json:"record"`
@@ -79,7 +80,7 @@ func (s *Server) snapshot() ([]byte, error) {
 		for user, value := range spawn.ClaimedBy {
 			claimed[user] = value
 		}
-		state.Spawns[id] = persistedSpawn{Record: *spawn, ClaimedBy: claimed, OwnerID: spawn.OwnerID, DemoOnly: spawn.demoOnly}
+		state.Spawns[id] = persistedSpawn{Record: *spawn, ClaimedBy: claimed, OwnerID: spawn.OwnerID, DemoOnly: spawn.demoOnly, ShowcaseOnly: spawn.showcaseOnly}
 	}
 	for id, b := range s.battles {
 		state.Battles[id] = persistedBattle{Record: *b, Defending: b.Defending}
@@ -182,6 +183,7 @@ func (s *Server) restore(payload []byte) error {
 		spawn := saved.Record
 		spawn.OwnerID = saved.OwnerID
 		spawn.demoOnly = saved.DemoOnly
+		spawn.showcaseOnly = saved.ShowcaseOnly
 		spawn.ClaimedBy = saved.ClaimedBy
 		if spawn.ClaimedBy == nil {
 			spawn.ClaimedBy = map[string]bool{}

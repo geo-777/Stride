@@ -123,6 +123,7 @@ data class StrideUiState(
     val nearbyLoading: Boolean = false,
     val nearbyError: String? = null,
     val nearbyPlayers: List<NearbyPlayer> = emptyList(),
+    val nearbyPlayersError: String? = null,
     val claimBusy: Boolean = false,
     val claimError: String? = null,
     val nextMilestoneDistanceM: Int? = null,
@@ -536,6 +537,8 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         lastLatitude = session.lastLatitude,
         lastLongitude = session.lastLongitude,
         pendingSamples = session.pendingSamples,
+        nearbyPlayers = if (session.status == "active" && activityId == session.id) nearbyPlayers else emptyList(),
+        nearbyPlayersError = if (session.status == "active" && activityId == session.id) nearbyPlayersError else null,
         // A new trail starts clean; within the same trail, keep the last message
         // until the recorder or a tap replaces it.
         activityError = if (activityId == session.id) session.lastError ?: activityError else session.lastError,
@@ -647,7 +650,17 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                     } }
                 apiCall { repository.nearbyPlayers(token, latitude, longitude) }
                     .onSuccess { players -> mutableState.update { state ->
-                        if (state.activityId == id && state.activityStatus == "active") state.copy(nearbyPlayers = players) else state
+                        if (sessionEpoch == epoch && state.activityId == id && state.activityStatus == "active") {
+                            state.copy(nearbyPlayers = players, nearbyPlayersError = null)
+                        } else state
+                    } }
+                    .onFailure { error -> mutableState.update { state ->
+                        if (sessionEpoch == epoch && state.activityId == id && state.activityStatus == "active") {
+                            val message = if ((error as? ApiException)?.statusCode == 409) {
+                                "Waiting for a recent precise GPS fix to sync."
+                            } else error.userMessage()
+                            state.copy(nearbyPlayers = emptyList(), nearbyPlayersError = message)
+                        } else state
                     } }
             } finally {
                 if (sessionEpoch == epoch) mutableState.update { state ->
@@ -732,7 +745,10 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     fun setNearbyVisibility(enabled: Boolean) = viewModelScope.launch {
         val token = repository.restoreToken() ?: return@launch
         apiCall { repository.setNearbyVisibility(token, enabled) }
-            .onSuccess { visible -> mutableState.update { state -> state.copy(user = state.user?.copy(shareNearby = visible), toastMessage = if (visible) "Nearby visibility on · position is approximate" else "Nearby visibility off") } }
+            .onSuccess { visible ->
+                mutableState.update { state -> state.copy(user = state.user?.copy(shareNearby = visible), toastMessage = if (visible) "Nearby visibility on · position is approximate" else "Nearby visibility off") }
+                refreshNearbySpawns()
+            }
             .onFailure { error -> if (!expireSession(error)) mutableState.update { it.copy(socialError = error.userMessage()) } }
     }
 

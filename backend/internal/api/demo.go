@@ -113,7 +113,8 @@ func (s *Server) accountEnabledLocked(user *userRecord) bool {
 }
 
 func (s *Server) spawnEnabledLocked(spawn *Spawn) bool {
-	return !spawn.demoOnly || (spawn.OwnerID == s.demoUserID && s.demoFindItem != "")
+	return (!spawn.showcaseOnly || s.spawnConfig.Showcase) &&
+		(!spawn.demoOnly || (spawn.OwnerID == s.demoUserID && s.demoFindItem != ""))
 }
 
 func (s *Server) placeDemoFindLocked(user, activity string, lat, lon float64, now time.Time) *Spawn {

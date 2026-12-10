@@ -138,7 +138,14 @@ class HttpStrideRepository(
         request("POST", "/users/nearby-visibility", JSONObject().put("enabled", enabled), token).optBoolean("share_nearby")
 
     override suspend fun nearbyPlayers(token: String, latitude: Double, longitude: Double): List<NearbyPlayer> {
-        val rows = request("GET", "/players/nearby?latitude=$latitude&longitude=$longitude", token = token).optJSONArray("players") ?: JSONArray()
+        val response = try {
+            request("GET", "/players/nearby", token = token)
+        } catch (error: ApiException) {
+            // Keep discovery working on older servers that require query coordinates.
+            if (error.statusCode != 400) throw error
+            request("GET", "/players/nearby?latitude=$latitude&longitude=$longitude", token = token)
+        }
+        val rows = response.optJSONArray("players") ?: JSONArray()
         return buildList { for (index in 0 until rows.length()) {
             val row = rows.getJSONObject(index)
             add(NearbyPlayer(row.getString("id"), row.getString("username"), row.optInt("level"), row.getDouble("latitude"), row.getDouble("longitude"), row.optInt("distance_m")))

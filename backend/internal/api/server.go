@@ -97,6 +97,7 @@ type Spawn struct {
 	Limited           bool            `json:"limited,omitempty"`
 	ClaimedBy         map[string]bool `json:"-"`
 	demoOnly          bool
+	showcaseOnly      bool
 }
 type itemDefinition struct {
 	Kind     string
@@ -444,13 +445,11 @@ func (s *Server) setNearbyVisibility(c *gin.Context) {
 }
 
 func (s *Server) nearbyPlayers(c *gin.Context) {
-	lat, err := strconv.ParseFloat(c.Query("latitude"), 64)
-	if err != nil || math.IsNaN(lat) || math.IsInf(lat, 0) || lat < -90 || lat > 90 {
-		writeError(c, 400, "valid latitude and longitude are required")
-		return
-	}
-	lon, err := strconv.ParseFloat(c.Query("longitude"), 64)
-	if err != nil || math.IsNaN(lon) || math.IsInf(lon, 0) || lon < -180 || lon > 180 {
+	latQuery, hasLat := c.GetQuery("latitude")
+	lonQuery, hasLon := c.GetQuery("longitude")
+	lat, latErr := strconv.ParseFloat(latQuery, 64)
+	lon, lonErr := strconv.ParseFloat(lonQuery, 64)
+	if (hasLat || hasLon) && (latErr != nil || lonErr != nil || !validOptionalSignal(&lat, -90, 90) || !validOptionalSignal(&lon, -180, 180)) {
 		writeError(c, 400, "valid latitude and longitude are required")
 		return
 	}
@@ -458,20 +457,21 @@ func (s *Server) nearbyPlayers(c *gin.Context) {
 	defer s.mu.Unlock()
 	now := time.Now()
 	viewer := s.activeActivityLocked(uid(c))
-	if viewer == nil || viewer.LastAt.IsZero() || now.Sub(viewer.LastAt) > 2*time.Minute || viewer.LastAccuracyM > 50 || haversine(lat, lon, viewer.LastLat, viewer.LastLon) > 100 {
+	if viewer == nil || viewer.LastAt.IsZero() || now.Sub(viewer.LastAt) > 2*time.Minute || viewer.LastAccuracyM > 50 ||
+		(hasLat && haversine(lat, lon, viewer.LastLat, viewer.LastLon) > 100) {
 		writeError(c, 409, "a fresh accurate location from your active activity is required")
 		return
 	}
 	players := []gin.H{}
 	for userID, user := range s.users {
-		if userID == uid(c) || !user.ShareNearby {
+		if userID == uid(c) || !user.ShareNearby || !s.accountEnabledLocked(user) {
 			continue
 		}
 		activity := s.activeActivityLocked(userID)
 		if activity == nil || activity.LastAt.IsZero() || now.Sub(activity.LastAt) > 2*time.Minute || activity.LastAccuracyM > 50 {
 			continue
 		}
-		distance := haversine(lat, lon, activity.LastLat, activity.LastLon)
+		distance := haversine(viewer.LastLat, viewer.LastLon, activity.LastLat, activity.LastLon)
 		if distance > 2000 {
 			continue
 		}
@@ -736,14 +736,25 @@ func (s *Server) samples(c *gin.Context) {
 		a.MilestonesAwarded = newMilestones
 	}
 	a.NextSequence, a.LastLat, a.LastLon, a.LastAt, a.verifiedDistanceExact = seq, lat, lon, lastAt, distanceExact
-	if accuracy <= 50 && len(routePoints) > 0 && sampleSignalReason(a.Mode, routePoints[len(routePoints)-1]) == "" {
+	for i := len(routePoints) - 1; i >= 0; i-- {
+		point := routePoints[i]
+		reason := sampleSignalReason(a.Mode, point)
+		// A stationary fix is enough to discover a marker. Distance and
+		// collection still go through their own validation.
+		if now.Sub(point.Timestamp) > 2*time.Minute || (reason != "" && reason != "no_steps_detected") {
+			continue
+		}
 		user := uid(c)
-		s.milestoneSpawnLocked(user, a.ID, s.nextMilestoneItemLocked(user), (newMilestones+1)*threshold, lat, lon, now, false)
-		if accuracy <= 25 {
-			if spawn := s.placeDemoFindLocked(user, a.ID, lat, lon, now); spawn != nil {
+		s.milestoneSpawnLocked(user, a.ID, s.nextMilestoneItemLocked(user), (newMilestones+1)*threshold, point.Latitude, point.Longitude, now, false)
+		if spawn := s.placeShowcaseBerryLocked(user, a.ID, point.Latitude, point.Longitude, now); spawn != nil {
+			spawnedItems = append(spawnedItems, spawn.ID)
+		}
+		if point.AccuracyM <= 25 {
+			if spawn := s.placeDemoFindLocked(user, a.ID, point.Latitude, point.Longitude, now); spawn != nil {
 				spawnedItems = append(spawnedItems, spawn.ID)
 			}
 		}
+		break
 	}
 	a.LastAccuracyM = accuracy
 	a.StationarySince = stationarySince

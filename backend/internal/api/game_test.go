@@ -333,7 +333,7 @@ func TestNearbyPlayersAreOptInFreshAndApproximate(t *testing.T) {
 	starter(t, h, runner)
 	startAtPoint(t, h, viewer, "walking", 12.0014, 77.0014)
 	startAtPoint(t, h, runner, "walking", 12.0014, 77.0014)
-	query := "/players/nearby?latitude=12.0014&longitude=77.0014"
+	query := "/players/nearby"
 	if rr := call(t, h, "GET", "/players/nearby?latitude=13&longitude=77", viewer, nil); rr.Code != 409 {
 		t.Fatalf("presence query outside caller location status=%d", rr.Code)
 	}
@@ -364,6 +364,12 @@ func TestNearbyPlayersAreOptInFreshAndApproximate(t *testing.T) {
 	player := response.Players[0]
 	if player.Username != "nearrunner" || player.Latitude != 12.002 || player.Longitude != 77.002 || (player.Latitude == 12.0014 && player.Longitude == 77.0014) {
 		t.Fatalf("presence was not coarsened: %+v", player)
+	}
+	if rr := call(t, h, "POST", "/users/nearby-visibility", viewer, map[string]bool{"enabled": true}); rr.Code != 200 {
+		t.Fatalf("enable viewer presence: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := call(t, h, "GET", query, runner, nil); rr.Code != 200 || !strings.Contains(rr.Body.String(), "nearviewer") || strings.Contains(rr.Body.String(), "nearrunner") {
+		t.Fatalf("players should see one another and never see themselves: %d %s", rr.Code, rr.Body.String())
 	}
 	if rr := call(t, h, "POST", "/users/nearby-visibility", runner, map[string]bool{"enabled": false}); rr.Code != 200 {
 		t.Fatalf("disable presence status=%d", rr.Code)
