@@ -30,6 +30,7 @@ A native Android, location-based multiplayer fitness RPG that combines Strava-st
 ### Exploration and collectibles
 - Map displays nearby collectibles with rarity, requirements and availability.
 - Personal collectibles unlock at verified activity-distance milestones, encouraging meaningful movement between rewards.
+- A private preview appears near the user's first usable activity fix, wherever they record. It shows the remaining distance and unlocks at the milestone. Public test markers are separate and optional.
 - Public collectibles are shared world spawns visible to eligible nearby players; common drops can be claimed once per player, limited drops have shared capacity.
 - Collectible types: food, armour cards and combat move cards.
 - Rare/legendary items require minimum user levels; locked items may remain visible with requirements.

@@ -12,7 +12,7 @@ Review date: 2026-12-11. These sources establish area context, not exact point a
 
 ## Activation
 
-`spawns.thrissur.json` contains three example map markers offset around the public landmark reference (10.5249, 76.2144). These are deliberately `vetted:false`: the offsets are game placements, not surveyed safe points. The user authorized this policy on 2026-12-11; the sources establish the area context only. Personal milestones also create random markers within half the claim radius of the current GPS fix, with no site-review prerequisite.
+`spawns.thrissur.json` contains five example map markers offset around the public landmark reference (10.5249, 76.2144). These are deliberately `vetted:false`: the offsets are game placements, not surveyed safe points. The user authorized this policy on 2026-12-11; the sources establish the area context only. Personal milestones also create random markers within half the claim radius of the current GPS fix, with no site-review prerequisite.
 
 When starting from `backend/`, set `SPAWN_SEED_FILE=config/spawns.thrissur.json` and `CLAIM_RADIUS_M=200`. Each public marker has capacity 100 and expires on 2027-12-31; use new IDs for a new event instead of silently resetting claimed stock. The seed file uses no personal GPS data.
 

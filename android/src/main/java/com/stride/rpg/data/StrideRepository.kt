@@ -5,6 +5,7 @@ import com.stride.rpg.model.PublicProfile
 import com.stride.rpg.model.CharacterProfile
 import com.stride.rpg.model.InventoryEntry
 import com.stride.rpg.model.NearbySpawn
+import com.stride.rpg.model.NearbyFinds
 import com.stride.rpg.model.BattleState
 import com.stride.rpg.model.BattleSnapshot
 import com.stride.rpg.model.FriendDirectory
@@ -76,7 +77,9 @@ interface StrideRepository {
     suspend fun resumeActivity(token: String, activityId: String)
     suspend fun finishActivity(token: String, activityId: String): ActivityFinish
     suspend fun inventory(token: String): List<InventoryEntry>
-    suspend fun nearbySpawns(token: String, latitude: Double, longitude: Double): List<NearbySpawn>
+    suspend fun nearbyFinds(token: String, latitude: Double, longitude: Double): NearbyFinds
+    suspend fun nearbySpawns(token: String, latitude: Double, longitude: Double): List<NearbySpawn> =
+        nearbyFinds(token, latitude, longitude).items
     suspend fun claimSpawn(token: String, spawnId: String, activityId: String)
     suspend fun feed(token: String, item: String, idempotencyKey: String)
     suspend fun upgrade(token: String, item: String, idempotencyKey: String)
@@ -169,11 +172,11 @@ class HttpStrideRepository(
         }.sortedBy { it.item }
     }
 
-    override suspend fun nearbySpawns(token: String, latitude: Double, longitude: Double): List<NearbySpawn> {
+    override suspend fun nearbyFinds(token: String, latitude: Double, longitude: Double): NearbyFinds {
         val response = request("GET", "/spawns/nearby?latitude=$latitude&longitude=$longitude", token = token)
         val rows = response.optJSONArray("items") ?: JSONArray()
         val claimRadiusM = response.optInt("claim_radius_m", 200)
-        return buildList {
+        val items = buildList {
             for (index in 0 until rows.length()) {
                 val row = rows.getJSONObject(index)
                 add(NearbySpawn(
@@ -182,9 +185,21 @@ class HttpStrideRepository(
                     minUserLevel = row.optInt("min_user_level"), requiredDistanceM = row.optInt("required_distance_m"),
                     remaining = row.optInt("remaining"), locked = row.optBoolean("locked"),
                     claimRadiusM = claimRadiusM,
+                    rarity = row.optString("rarity", "common"),
+                    personal = row.optBoolean("personal"),
+                    itemType = row.optString("item_type"),
+                    available = row.optBoolean("available").takeUnless { row.isNull("available") },
+                    unavailableReason = row.optString("unavailable_reason").takeUnless { it.isBlank() || it == "null" },
+                    distanceM = row.optDouble("distance_m").takeIf { it.isFinite() && it >= 0 },
+                    preview = row.optBoolean("preview"),
                 ))
             }
         }
+        return NearbyFinds(
+            items = items,
+            nextMilestoneDistanceM = response.optInt("next_milestone_distance_m", -1).takeIf { it >= 0 },
+            remainingDistanceM = response.optInt("distance_remaining_m", -1).takeIf { it >= 0 },
+        )
     }
 
     override suspend fun claimSpawn(token: String, spawnId: String, activityId: String) {

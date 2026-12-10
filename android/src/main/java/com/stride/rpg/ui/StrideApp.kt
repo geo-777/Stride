@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -74,9 +75,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -96,6 +99,7 @@ import com.stride.rpg.model.itemDisplayName
 import com.stride.rpg.model.xpProgress
 import kotlinx.coroutines.delay
 import java.time.Instant
+import kotlin.math.roundToInt
 import com.stride.rpg.ui.theme.Canvas as CanvasColor
 import com.stride.rpg.ui.theme.Coral
 import com.stride.rpg.ui.theme.Ink
@@ -386,8 +390,8 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
     val haptics = LocalHapticFeedback.current
     val discoveredSpawnIds = remember(state.activityId) { mutableSetOf<String>() }
     LaunchedEffect(state.activityId, state.activityStatus, state.nearbySpawns) {
-        val newlyFound = state.nearbySpawns.filter { !it.locked && it.id !in discoveredSpawnIds }
-        discoveredSpawnIds.addAll(state.nearbySpawns.map { it.id })
+        val newlyFound = state.nearbySpawns.filter { !it.marker().locked && it.id !in discoveredSpawnIds }
+        discoveredSpawnIds.addAll(newlyFound.map { it.id })
         if (state.activityStatus == "active" && newlyFound.isNotEmpty()) {
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         }
@@ -411,13 +415,14 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
     }
 
     state.claimCandidate?.let { spawn ->
-        AlertDialog(
-            onDismissRequest = viewModel::cancelSpawnClaim,
-            title = { Text("A little trail find") },
-            text = { Text("Only claim after stopping somewhere safe. The server checks your latest verified location within ${spawn.claimRadiusM} m and your activity distance.") },
-            confirmButton = { TextButton(onClick = { viewModel.confirmSpawnClaim() }) { Text("I'M STOPPED", color = LeafDeep, fontWeight = FontWeight.Black) } },
-            dismissButton = { TextButton(onClick = viewModel::cancelSpawnClaim) { Text("NOT YET", color = Muted) } },
-            containerColor = Color.White,
+        CollectibleDetails(
+            spawn = spawn,
+            activityStatus = state.activityStatus,
+            verifiedDistanceM = state.verifiedDistanceM,
+            busy = state.claimBusy,
+            claimError = state.claimError,
+            onClaim = { viewModel.confirmSpawnClaim() },
+            onClose = viewModel::cancelSpawnClaim,
         )
     }
 
@@ -428,11 +433,8 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             Text("Location is used only while you record. Your live route is private.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
         item { TrailMapCard(state, viewModel) }
-        if (state.nearbySpawns.isNotEmpty()) {
-            item {
-                Text("NEARBY FINDS · FROM THE SERVER", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
-            }
-            items(state.nearbySpawns, key = { it.id }) { spawn -> NearbySpawnCard(spawn, state, viewModel) }
+        if (state.selectedHistoryActivityId == null) {
+            item { NearbyFindsStatus(state, viewModel::refreshNearbySpawns) }
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -514,6 +516,11 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             }
             Text("No sprinting to spawns. Pull over or step aside before interacting.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 28.dp, top = 3.dp))
         }
+        if (state.selectedHistoryActivityId == null) {
+            items(state.nearbySpawns, key = { it.id }) { spawn ->
+                NearbySpawnCard(spawn, state.activityStatus, state.verifiedDistanceM) { viewModel.requestSpawnClaim(spawn) }
+            }
+        }
         item {
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -549,22 +556,105 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
 }
 
 @Composable
-private fun NearbySpawnCard(spawn: NearbySpawn, state: StrideUiState, viewModel: StrideViewModel) {
-    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFFFFF1CD)), contentAlignment = Alignment.Center) {
-                Icon(Icons.Rounded.Star, null, tint = Color(0xFF9A6A00))
+private fun NearbyFindsStatus(state: StrideUiState, onRefresh: () -> Unit) {
+    val canRefresh = state.activityStatus == "active" && state.lastLatitude != null && state.lastLongitude != null
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("NEARBY FINDS", color = LeafDeep, fontSize = 11.sp, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+            if (canRefresh) {
+                TextButton(onClick = onRefresh, enabled = !state.nearbyLoading && !state.claimBusy) {
+                    Text(if (state.nearbyLoading) "Refreshing…" else "Refresh")
+                }
             }
+        }
+        val message = when {
+            state.nearbyError != null -> "Couldn’t refresh finds. ${state.nearbyError}"
+            state.activityStatus == "paused" -> "Resume the trail to update finds and claim."
+            state.activityStatus != "active" -> "Start a trail to discover collectibles."
+            state.lastLatitude == null || state.lastLongitude == null -> "Waiting for GPS. Enable precise location and try under open sky."
+            state.remainingDistanceM != null && state.remainingDistanceM > 0 -> "${formatDistance(state.remainingDistanceM)} of verified travel to the next personal find."
+            state.nearbyLoading && state.nearbySpawns.isEmpty() -> "Looking for collectibles…"
+            state.nearbySpawns.isEmpty() && (state.pendingSamples > 0 || state.nextMilestoneDistanceM == null) -> "Waiting for your GPS points to sync."
+            state.nearbySpawns.isEmpty() -> "No finds nearby yet. Keep recording to unlock one."
+            else -> null
+        }
+        message?.let { Text(it, color = Muted, fontSize = 12.sp) }
+    }
+}
+
+@Composable
+private fun CollectibleImage(spawn: NearbySpawn) {
+    val density = LocalDensity.current.density
+    val appearance = spawn.marker()
+    val image = remember(appearance, density) { appearance.bitmap(density).asImageBitmap() }
+    Image(image, contentDescription = null, modifier = Modifier.size(40.dp))
+}
+
+private fun collectibleStatus(spawn: NearbySpawn, activityStatus: String?, verifiedDistanceM: Int): String? = when {
+    spawn.locked || spawn.unavailableReason == "level_required" -> "Reach level ${spawn.minUserLevel} to claim."
+    activityStatus != "active" || spawn.unavailableReason == "activity_required" -> "Record an active trail to claim."
+    spawn.preview || spawn.unavailableReason == "distance_required" ||
+        (spawn.available == null && verifiedDistanceM < spawn.requiredDistanceM) ->
+        "${formatDistance((spawn.requiredDistanceM - verifiedDistanceM).coerceAtLeast(0))} of verified travel to unlock."
+    spawn.unavailableReason == "outside_radius" -> "Get within ${spawn.claimRadiusM} m to claim."
+    spawn.unavailableReason == "fresh_location_required" -> "Wait for a fresh, accurate GPS fix."
+    spawn.unavailableReason == "stop_required" -> "Stop somewhere safe and wait for GPS to confirm."
+    spawn.available == false -> "This find is unavailable right now."
+    else -> null
+}
+
+@Composable
+internal fun CollectibleDetails(
+    spawn: NearbySpawn,
+    activityStatus: String?,
+    verifiedDistanceM: Int,
+    busy: Boolean,
+    claimError: String?,
+    onClaim: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val rarity = spawn.marker().rarity
+    val status = collectibleStatus(spawn, activityStatus, verifiedDistanceM)
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                CollectibleImage(spawn)
+                Text(itemDisplayName(spawn.item))
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${rarity.label} · ${if (spawn.personal) "Personal find" else "Shared find"}", color = Color(rarity.color), fontWeight = FontWeight.Bold)
+                spawn.distanceM?.let { Text("${formatDistance(it.roundToInt())} away · Claim radius ${spawn.claimRadiusM} m") }
+                Text(status ?: "Claim while stopped in a safe spot within ${spawn.claimRadiusM} m.")
+                claimError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            if (status == null || busy) {
+                TextButton(onClick = onClaim, enabled = !busy) {
+                    Text(if (busy) "Claiming…" else "Claim find", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text("Close") } },
+        containerColor = Color.White,
+    )
+}
+
+@Composable
+private fun NearbySpawnCard(spawn: NearbySpawn, activityStatus: String?, verifiedDistanceM: Int, onDetails: () -> Unit) {
+    val rarity = spawn.marker().rarity
+    Card(onClick = onDetails, shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            CollectibleImage(spawn)
             Column(Modifier.weight(1f).padding(horizontal = 11.dp)) {
                 Text(itemDisplayName(spawn.item), color = Ink, fontWeight = FontWeight.ExtraBold)
-                Text(if (spawn.locked) "Level ${spawn.minUserLevel} required" else "Within ${spawn.claimRadiusM} m · needs ${spawn.requiredDistanceM} m verified · ${spawn.remaining} left", color = Muted, fontSize = 11.sp)
+                Text(rarity.label, color = Color(rarity.color), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                Text(collectibleStatus(spawn, activityStatus, verifiedDistanceM) ?: "Ready to claim", color = Muted, fontSize = 11.sp)
             }
-            Button(
-                onClick = { viewModel.requestSpawnClaim(spawn) },
-                enabled = !spawn.locked && state.activityStatus == "active" && state.verifiedDistanceM >= spawn.requiredDistanceM,
-                colors = ButtonDefaults.buttonColors(containerColor = LeafDeep),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            ) { Text("CLAIM", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+            Text("Details", color = LeafDeep, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -588,14 +678,7 @@ private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
             routeKey = state.selectedHistoryActivityId?.let { "history:$it" } ?: "live:${state.activityId}",
             live = state.selectedHistoryActivityId == null,
             onSpawnSelected = { id ->
-                val spawn = state.nearbySpawns.firstOrNull { it.id == id }
-                when {
-                    spawn == null -> Unit
-                    spawn.locked -> viewModel.setActivityError("Reach level ${spawn.minUserLevel} to claim ${itemDisplayName(spawn.item)}.")
-                    state.activityStatus != "active" -> viewModel.setActivityError("Start a trail to claim ${itemDisplayName(spawn.item)}.")
-                    state.verifiedDistanceM < spawn.requiredDistanceM -> viewModel.setActivityError("Get closer: ${spawn.requiredDistanceM} m verified is needed for ${itemDisplayName(spawn.item)}.")
-                    else -> viewModel.requestSpawnClaim(spawn)
-                }
+                state.nearbySpawns.firstOrNull { it.id == id }?.let(viewModel::requestSpawnClaim)
             },
             modifier = mapModifier.height(mapHeight),
         )
@@ -605,7 +688,12 @@ private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
             Text(com.stride.rpg.BuildConfig.MAP_ATTRIBUTION, color = Muted, fontSize = 10.sp, modifier = Modifier.weight(1f).clickable { uriHandler.openUri("https://www.openstreetmap.org/copyright") })
             Text("Report a map issue", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { uriHandler.openUri("https://www.openstreetmap.org/fixthemap") })
         }
-        Text(if (state.routePoints.isEmpty()) "Your GPS route appears here while you record." else "GPS route · private to your account.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+        val legend = if (state.selectedHistoryActivityId == null) {
+            "Blue dot: your location · Shaped pins: collectibles · Lock: requirements"
+        } else {
+            "Green line: recorded route"
+        }
+        Text(legend, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
     }
     Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
         if (landscape) {

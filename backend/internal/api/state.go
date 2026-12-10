@@ -16,6 +16,7 @@ type persistedUser struct {
 	User         User   `json:"user"`
 	PasswordHash []byte `json:"password_hash"`
 	CombatRating int    `json:"combat_rating"`
+	Demo         bool   `json:"demo,omitempty"`
 }
 type persistedActivity struct {
 	Record                Activity      `json:"record"`
@@ -35,6 +36,7 @@ type persistedSpawn struct {
 	Record    Spawn           `json:"record"`
 	ClaimedBy map[string]bool `json:"claimed_by"`
 	OwnerID   string          `json:"owner_id"`
+	DemoOnly  bool            `json:"demo_only,omitempty"`
 }
 type persistedBattle struct {
 	Record    Battle `json:"record"`
@@ -66,7 +68,7 @@ func (s *Server) snapshot() ([]byte, error) {
 	defer s.mu.Unlock()
 	state := persistedState{Users: map[string]persistedUser{}, ByName: s.byName, Activities: map[string]persistedActivity{}, Characters: s.characters, CharacterXP: s.characterXP, UserXPRemainder: s.userXPRemainder, CharacterXPRemainder: s.characterXPRemainder, MilestoneRewardIndex: s.milestoneRewardIndex, Spawns: map[string]persistedSpawn{}, Inventory: s.inventory, Claims: s.claims, ItemLevels: s.itemLevels, Equipment: s.equipment, Moves: s.moves, Battles: map[string]persistedBattle{}, AppliedKeys: s.appliedKeys, Friends: s.friends, FriendRequests: s.friendRequests}
 	for id, user := range s.users {
-		state.Users[id] = persistedUser{User: user.User, PasswordHash: user.passwordHash, CombatRating: user.CombatRating}
+		state.Users[id] = persistedUser{User: user.User, PasswordHash: user.passwordHash, CombatRating: user.CombatRating, Demo: user.demo}
 	}
 	for id, a := range s.activities {
 		state.Activities[id] = persistedActivity{Record: *a, Owner: s.activityOwner[id], LastLat: a.LastLat, LastLon: a.LastLon, LastAt: a.LastAt, LastAccuracyM: a.LastAccuracyM, StartedAt: a.StartedAt, PausedAt: a.PausedAt, PausedDuration: a.pausedDuration, VerifiedDistanceExact: a.verifiedDistanceExact, RoutePoints: a.RoutePoints, StationarySince: a.StationarySince}
@@ -76,7 +78,7 @@ func (s *Server) snapshot() ([]byte, error) {
 		for user, value := range spawn.ClaimedBy {
 			claimed[user] = value
 		}
-		state.Spawns[id] = persistedSpawn{Record: *spawn, ClaimedBy: claimed, OwnerID: spawn.OwnerID}
+		state.Spawns[id] = persistedSpawn{Record: *spawn, ClaimedBy: claimed, OwnerID: spawn.OwnerID, DemoOnly: spawn.demoOnly}
 	}
 	for id, b := range s.battles {
 		state.Battles[id] = persistedBattle{Record: *b, Defending: b.Defending}
@@ -149,7 +151,7 @@ func (s *Server) restore(payload []byte) error {
 	defer s.mu.Unlock()
 	s.users = map[string]*userRecord{}
 	for id, user := range state.Users {
-		s.users[id] = &userRecord{User: user.User, passwordHash: user.PasswordHash, CombatRating: user.CombatRating}
+		s.users[id] = &userRecord{User: user.User, passwordHash: user.PasswordHash, CombatRating: user.CombatRating, demo: user.Demo}
 	}
 	s.byName = state.ByName
 	s.activities = map[string]*Activity{}
@@ -178,6 +180,7 @@ func (s *Server) restore(payload []byte) error {
 	for id, saved := range state.Spawns {
 		spawn := saved.Record
 		spawn.OwnerID = saved.OwnerID
+		spawn.demoOnly = saved.DemoOnly
 		spawn.ClaimedBy = saved.ClaimedBy
 		if spawn.ClaimedBy == nil {
 			spawn.ClaimedBy = map[string]bool{}

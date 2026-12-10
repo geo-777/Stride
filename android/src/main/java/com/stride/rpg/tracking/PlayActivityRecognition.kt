@@ -57,7 +57,8 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
         if (!enabled) return
         val result = ActivityTransitionResult.extractResult(intent) ?: return
         result.transitionEvents.forEach { event ->
-            if (event.elapsedRealTimeNanos < changedAtNs) return@forEach
+            if (event.elapsedRealTimeNanos < changedAtNs ||
+                event.elapsedRealTimeNanos > SystemClock.elapsedRealtimeNanos()) return@forEach
             changedAtNs = event.elapsedRealTimeNanos
             if (event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER) {
                 currentActivity = event.activityType
@@ -73,12 +74,20 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
         private var changedAtNs = 0L
         fun clear() { enabled = false; currentActivity = DetectedActivity.UNKNOWN; changedAtNs = SystemClock.elapsedRealtimeNanos() }
         fun enable() { clear(); enabled = true }
-        fun motion(): String? = when (currentActivity) {
-            DetectedActivity.WALKING -> "walking"
-            DetectedActivity.RUNNING -> "running"
-            DetectedActivity.ON_BICYCLE -> "cycling"
-            DetectedActivity.IN_VEHICLE -> "vehicle"
-            else -> null
+        fun motion(capturedAt: Long, now: Long): String? {
+            if (!enabled || !MotionEvidence.usableFixTime(capturedAt, now) ||
+                capturedAt - changedAtNs !in 0..MAX_TRANSITION_AGE_NS) {
+                return null
+            }
+            return when (currentActivity) {
+                DetectedActivity.WALKING -> "walking"
+                DetectedActivity.RUNNING -> "running"
+                DetectedActivity.ON_BICYCLE -> "cycling"
+                DetectedActivity.IN_VEHICLE -> "vehicle"
+                else -> null
+            }
         }
+
+        private const val MAX_TRANSITION_AGE_NS = 120_000_000_000L
     }
 }

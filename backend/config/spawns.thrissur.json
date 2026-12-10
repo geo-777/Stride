@@ -31,5 +31,27 @@
     "required_distance_m": 0,
     "capacity": 100,
     "expires_at": "2027-12-31T23:59:59Z"
+  },
+  {
+    "id": "thrissur-round-moss-mail-v1",
+    "latitude": 10.5256,
+    "longitude": 76.2131,
+    "item": "moss-mail",
+    "vetted": false,
+    "min_user_level": 2,
+    "required_distance_m": 0,
+    "capacity": 30,
+    "expires_at": "2027-12-31T23:59:59Z"
+  },
+  {
+    "id": "thrissur-round-wind-dash-v1",
+    "latitude": 10.5242,
+    "longitude": 76.2156,
+    "item": "wind-dash",
+    "vetted": false,
+    "min_user_level": 5,
+    "required_distance_m": 0,
+    "capacity": 30,
+    "expires_at": "2027-12-31T23:59:59Z"
   }
 ]

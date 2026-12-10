@@ -310,11 +310,11 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
                 val meters = GpsQuality.distanceMeters(previous.latitude, previous.longitude, location.latitude, location.longitude)
                 val seconds = (location.time - requireNotNull(previousTimeMs)) / 1000.0
                 if (seconds > 0) {
-                    val measuredSpeed = motion.speedMps ?: location.speed.toDouble().takeIf { location.hasSpeed() && it.isFinite() && it >= 0 }
+                    val measuredSpeed = motion.speedMps ?: location.speed.toDouble().takeIf { location.hasSpeed() && it.isFinite() && it >= 0 && (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond in 0f..1.5f) }
                     localDistance += GpsQuality.creditedMeters(meters, seconds, location.accuracy.toDouble(), previous.accuracyM, measuredSpeed)
                 }
             }
-            val reportedSpeed = motion.speedMps ?: if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) location.speed.toDouble() else null
+            val reportedSpeed = motion.speedMps ?: if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f && (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond in 0f..1.5f)) location.speed.toDouble() else null
             val speed = reportedSpeed?.takeIf { it.isFinite() && it in 0.0..MAX_TELEMETRY_VALUE }
             val steps = motion.stepsDelta?.takeIf { it in 0..MAX_STEPS_PER_FIX }
             val motionKind = motion.motion.takeIf { it in MOTION_KINDS } ?: "unknown"

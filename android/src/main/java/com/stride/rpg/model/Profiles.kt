@@ -21,6 +21,18 @@ data class NearbySpawn(
     val remaining: Int,
     val locked: Boolean,
     val claimRadiusM: Int = 200,
+    val rarity: String = "common",
+    val personal: Boolean = false,
+    val itemType: String = "",
+    val available: Boolean? = null,
+    val unavailableReason: String? = null,
+    val distanceM: Double? = null,
+    val preview: Boolean = false,
+)
+data class NearbyFinds(
+    val items: List<NearbySpawn>,
+    val nextMilestoneDistanceM: Int?,
+    val remainingDistanceM: Int?,
 )
 data class FriendProfile(val id: String, val username: String, val level: Int)
 data class FriendDirectory(val friends: List<FriendProfile>, val pendingReceived: List<FriendProfile>, val pendingSent: List<FriendProfile> = emptyList())

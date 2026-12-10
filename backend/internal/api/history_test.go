@@ -197,7 +197,7 @@ func TestStationaryClaimRequiresServerObservedStop(t *testing.T) {
 	if rr := claim(); rr.Code != 409 || !strings.Contains(rr.Body.String(), "stationary") {
 		t.Fatalf("moving claim status=%d %s", rr.Code, rr.Body.String())
 	}
-	stopped := map[string]any{"sequence": 2, "timestamp": base.Add(3 * time.Second), "latitude": 12.0001, "longitude": 77.0, "accuracy_m": 5.0}
+	stopped := map[string]any{"sequence": 2, "timestamp": base.Add(4 * time.Second), "latitude": 12.0001, "longitude": 77.0, "accuracy_m": 5.0}
 	if rr := call(t, h, "POST", fmt.Sprintf("/activities/%s/samples", activity.ID), token, map[string]any{"samples": []any{stopped}}); rr.Code != 200 {
 		t.Fatalf("stop sample: %d %s", rr.Code, rr.Body.String())
 	}

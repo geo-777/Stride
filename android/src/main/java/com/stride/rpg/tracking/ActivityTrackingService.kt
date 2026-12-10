@@ -58,7 +58,6 @@ class ActivityTrackingService : Service() {
     private var loopJob: Job? = null
     private var locationListener: LocationListener? = null
     private var activityId: String? = null
-    private var activityMode: String = "walking"
     private val recordingMutex = Mutex()
     private var fusedCallback: LocationCallback? = null
     private var playRecognition: PlayActivityRecognition? = null
@@ -106,7 +105,6 @@ class ActivityTrackingService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        activityMode = current.mode
 
         when (intent?.action) {
             ACTION_PAUSE -> pauseCapture(id)
@@ -158,15 +156,17 @@ class ActivityTrackingService : Service() {
         startMotionSensors()
         if (locationListener != null) return
         val listener = LocationListener { location ->
-            val ageMs = if (location.elapsedRealtimeNanos > 0) {
-                (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
+            val now = SystemClock.elapsedRealtimeNanos()
+            val capturedAt = location.elapsedRealtimeNanos
+            val ageMs = if (capturedAt > 0) {
+                (now - capturedAt) / 1_000_000L
             } else System.currentTimeMillis() - location.time
             if (!location.hasAccuracy() || !GpsQuality.usableFix(location.latitude, location.longitude, location.accuracy.toDouble(), ageMs)) {
                 return@LocationListener
             }
-            val telemetry = motionSignals.snapshot(activityMode, location).let { sensor ->
-                val recognized = ActivityTransitionReceiver.motion()
-                if (recognized != null && sensor.motion == "unknown") sensor.copy(motion = recognized) else sensor
+            val telemetry = motionSignals.snapshot(location, now).let { sensor ->
+                val recognized = ActivityTransitionReceiver.motion(capturedAt, now)
+                sensor.copy(motion = MotionEvidence.addTransition(sensor.motion, recognized, sensor.speedMps, sensor.stepsDelta))
             }
             // Enter the mutex on the main dispatcher in callback order. Otherwise
             // concurrent IO jobs can save a newer fix first and discard earlier points.
@@ -263,6 +263,8 @@ class ActivityTrackingService : Service() {
 
     private suspend fun syncLoop(id: String) {
         var lastAttemptAt = 0L
+        var uploadFailures = 0
+        var retryUploadAt = 0L
         while (serviceScope.isActive) {
             val session = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() }
             if (session == null) {
@@ -275,11 +277,17 @@ class ActivityTrackingService : Service() {
             if (session.status == "active" && !hasLocationPermission()) pauseCapture(id)
             else if (session.status == "active" && locationListener == null) beginLocationUpdates(id)
             val pending = withContext(Dispatchers.IO) { runCatching { store.pending(id, MAX_BATCH) }.getOrDefault(emptyList()) }
-            val now = System.currentTimeMillis()
-            val shouldUpload = pending.isNotEmpty() && (pending.size >= BATCH_SIZE || now - lastAttemptAt >= UPLOAD_INTERVAL_MS || session.status in setOf("finishing", "pausing"))
+            val now = SystemClock.elapsedRealtime()
+            val shouldUpload = pending.isNotEmpty() && now >= retryUploadAt && (pending.size >= BATCH_SIZE || now - lastAttemptAt >= UPLOAD_INTERVAL_MS || session.status in setOf("finishing", "pausing"))
             if (shouldUpload) {
                 lastAttemptAt = now
-                uploadBatch(id, pending)
+                if (uploadBatch(id, pending)) {
+                    uploadFailures = 0
+                    retryUploadAt = 0L
+                } else {
+                    uploadFailures = (uploadFailures + 1).coerceAtMost(4)
+                    retryUploadAt = SystemClock.elapsedRealtime() + (5_000L shl uploadFailures).coerceAtMost(60_000L)
+                }
             }
 
             val afterUpload = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() }
@@ -337,10 +345,10 @@ class ActivityTrackingService : Service() {
         }
     }
 
-    private suspend fun uploadBatch(id: String, batch: List<com.stride.rpg.data.ActivitySample>) {
+    private suspend fun uploadBatch(id: String, batch: List<com.stride.rpg.data.ActivitySample>): Boolean {
         val token = tokenForActivity(id) ?: run {
             withContext(Dispatchers.IO) { store.setError(id, "Sign in again to sync this activity. Saved points will be kept.") }
-            return
+            return false
         }
         try {
             val sync = repository.uploadSamples(token, id, batch)
@@ -349,6 +357,7 @@ class ActivityTrackingService : Service() {
                 store.setError(id, null)
             }
             updateNotification("Trail saved · ${sync.verifiedDistanceM} m verified")
+            return true
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             // A response can be lost after the server commits a batch. Ask its sequence cursor before retrying.
@@ -359,23 +368,27 @@ class ActivityTrackingService : Service() {
                     serverCursor = serverActivity.nextSequence
                     if (serverActivity.nextSequence > batch.first().sequence) {
                         withContext(Dispatchers.IO) { store.reconcile(id, serverActivity.nextSequence, serverActivity.verifiedDistanceM) }
+                        // This batch may have committed before the response was lost.
+                        // Send the remaining suffix from the reconciled cursor next time.
+                        return true
                     }
                 }
             } catch (reconcileError: Exception) {
                 if (reconcileError is CancellationException) throw reconcileError
             }
-            // A 4xx other than auth/rate-limit means the batch will never be accepted.
-            // Skip it and renumber future fixes so the outbox can drain and the trail can finish.
-            if (error is ApiException && error.statusCode in 400..499 && error.statusCode != 401 && error.statusCode != 408 && error.statusCode != 429) {
+            // Only a confirmed structural rejection should discard queued points.
+            // A paused or temporarily unavailable server session can still recover.
+            if (error is ApiException && error.statusCode in setOf(400, 422) && serverCursor != null) {
                 withContext(Dispatchers.IO) {
-                    store.restartSamples(id, batch.first().sequence, batch.last().sequence, serverCursor ?: batch.first().sequence)
+                    store.restartSamples(id, batch.first().sequence, batch.last().sequence, serverCursor)
                     store.setError(id, "Some route points were rejected by the server and skipped. The rest of your trail is safe.")
                 }
                 updateNotification("Skipped rejected route points · the rest of your trail is safe")
-                return
+                return true
             }
             withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Network unavailable. Saved points will retry.") }
             updateNotification("Offline · saved trail points will retry")
+            return false
         }
     }
 
@@ -453,7 +466,7 @@ class ActivityTrackingService : Service() {
         private const val CHANNEL_ID = "stride_activity"
         private const val NOTIFICATION_ID = 4317
         private const val LOCATION_INTERVAL_MS = 2_000L
-        private const val UPLOAD_INTERVAL_MS = 15_000L
+        private const val UPLOAD_INTERVAL_MS = 5_000L
         private const val POLL_INTERVAL_MS = 5_000L
         private const val BATCH_SIZE = 5
         private const val MAX_BATCH = 100

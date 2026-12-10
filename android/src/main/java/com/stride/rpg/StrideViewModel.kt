@@ -3,6 +3,7 @@ package com.stride.rpg
 import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -118,6 +119,12 @@ data class StrideUiState(
     val battleInboxHasMore: Boolean = false,
     val battleInboxError: String? = null,
     val nearbySpawns: List<NearbySpawn> = emptyList(),
+    val nearbyLoading: Boolean = false,
+    val nearbyError: String? = null,
+    val claimBusy: Boolean = false,
+    val claimError: String? = null,
+    val nextMilestoneDistanceM: Int? = null,
+    val remainingDistanceM: Int? = null,
     val claimCandidate: NearbySpawn? = null,
     val toastMessage: String? = null,
 )
@@ -137,7 +144,9 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     private val battleInboxMutex = Mutex()
     private var sessionEpoch = 0L
     private var sessionResetInProgress = false
-    private var lastNearbyRefreshAt = 0L
+    private val nearbyRefreshIntervalMs = 5_000L
+    private var lastNearbyRefreshAt: Long? = null
+    private var nearbyJob: Job? = null
     private var historyCursor: String? = null
     private var battleCursor: String? = null
     val state: StateFlow<StrideUiState> = mutableState.asStateFlow()
@@ -182,7 +191,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             actionPreferences.edit().remove(ACTIVE_BATTLE).apply()
             historyCursor = null
             battleCursor = null
-            lastNearbyRefreshAt = 0L
+            lastNearbyRefreshAt = null
             mutableState.value = StrideUiState(isLoading = false, errorMessage = message)
         } finally {
             sessionResetInProgress = false
@@ -281,6 +290,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     fun navigate(destination: Destination) {
         mutableState.update { it.copy(destination = destination, toastMessage = null) }
         if (destination == Destination.BATTLE) refreshBattleInbox()
+        if (destination == Destination.EXPLORE) refreshNearbySpawns()
     }
     fun selectMode(mode: ActivityMode) = mutableState.update { it.copy(activityMode = mode) }
     fun startActivity() = viewModelScope.launch {
@@ -307,7 +317,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 throw storeError
             }
             mutableState.update {
-                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", excludedRewardReason = null, routePoints = emptyList(), selectedHistoryActivityId = null, routeLoading = false, lastLatitude = null, lastLongitude = null, localDistanceM = 0, verifiedDistanceM = 0, pendingSamples = 0, nearbySpawns = emptyList(), claimCandidate = null, toastMessage = "Activity started · move at your own pace")
+                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", excludedRewardReason = null, routePoints = emptyList(), selectedHistoryActivityId = null, routeLoading = false, lastLatitude = null, lastLongitude = null, localDistanceM = 0, verifiedDistanceM = 0, pendingSamples = 0, nearbySpawns = emptyList(), nearbyLoading = false, nearbyError = null, nextMilestoneDistanceM = null, remainingDistanceM = null, claimCandidate = null, toastMessage = "Activity started · move at your own pace")
             }
             try {
                 ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_START, record.id)
@@ -317,7 +327,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 mutableState.update { it.copy(activityActive = true, activityPaused = true, activityStatus = "paused", activityError = error.userMessage()) }
             }
             routeRequestJob?.cancel()
-            lastNearbyRefreshAt = 0L
+            lastNearbyRefreshAt = null
             monitorActivity(record.id)
         } catch (error: Exception) {
             if (error is CancellationException) throw error
@@ -400,16 +410,18 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                     toastMessage = if (session.status == "finished" && current.activityStatus != "finished") "Activity saved · +${session.xpAwarded} XP" else current.toastMessage,
                 )
             }
-            if (session.status == "active" && session.lastLatitude != null && session.lastLongitude != null &&
-                System.currentTimeMillis() - lastNearbyRefreshAt >= 20_000L) {
-                val token = repository.restoreToken()
-                if (token != null) {
-                    lastNearbyRefreshAt = System.currentTimeMillis()
-                    apiCall { repository.nearbySpawns(token, session.lastLatitude, session.lastLongitude) }
-                        .onSuccess { spawns -> mutableState.update { it.copy(nearbySpawns = spawns) } }
-                }
+            val latest = mutableState.value
+            val due = lastNearbyRefreshAt?.let { SystemClock.elapsedRealtime() - it >= nearbyRefreshIntervalMs } ?: true
+            if (session.status == "active" && latest.destination == Destination.EXPLORE &&
+                latest.selectedHistoryActivityId == null && due) {
+                refreshNearbySpawns()
             }
             if (session.status == "finished") {
+                nearbyJob?.cancel()
+                mutableState.update {
+                    it.copy(nearbySpawns = emptyList(), nearbyLoading = false, nearbyError = null,
+                        claimCandidate = null, claimError = null, remainingDistanceM = null, nextMilestoneDistanceM = null)
+                }
                 if (!wasFinished) refreshActivityData()
                 return@launch
             }
@@ -594,26 +606,88 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         }
     }
 
-    fun requestSpawnClaim(spawn: NearbySpawn) = mutableState.update { it.copy(claimCandidate = spawn) }
-    fun cancelSpawnClaim() = mutableState.update { it.copy(claimCandidate = null) }
+    fun refreshNearbySpawns() {
+        val current = mutableState.value
+        val id = current.activityId ?: return
+        val latitude = current.lastLatitude ?: return
+        val longitude = current.lastLongitude ?: return
+        if (current.activityStatus != "active" || current.nearbyLoading || current.claimBusy) return
+        val epoch = sessionEpoch
+        lastNearbyRefreshAt = SystemClock.elapsedRealtime()
+        mutableState.update { it.copy(nearbyLoading = true, nearbyError = null) }
+        nearbyJob = viewModelScope.launch {
+            try {
+                val token = repository.restoreToken() ?: return@launch
+                apiCall { repository.nearbyFinds(token, latitude, longitude) }
+                    .onSuccess { finds ->
+                        mutableState.update { state ->
+                            if (state.activityId != id || state.activityStatus != "active") state
+                            else {
+                                val selection = state.claimCandidate?.let { selected ->
+                                    finds.items.firstOrNull { it.id == selected.id }
+                                }
+                                state.copy(
+                                    nearbySpawns = finds.items,
+                                    nextMilestoneDistanceM = finds.nextMilestoneDistanceM,
+                                    remainingDistanceM = finds.remainingDistanceM,
+                                    claimCandidate = selection,
+                                    toastMessage = if (state.claimCandidate != null && selection == null) {
+                                        state.claimError ?: "This find is no longer nearby."
+                                    } else state.toastMessage,
+                                )
+                            }
+                        }
+                    }
+                    .onFailure { error -> mutableState.update { state ->
+                        if (sessionEpoch == epoch && state.activityId == id) {
+                            state.copy(nearbyError = error.userMessage())
+                        } else state
+                    } }
+            } finally {
+                if (sessionEpoch == epoch) mutableState.update { state ->
+                    if (state.activityId == id) state.copy(nearbyLoading = false) else state
+                }
+            }
+        }
+    }
+
+    fun requestSpawnClaim(spawn: NearbySpawn) = mutableState.update { state ->
+        if (state.claimBusy) state else state.copy(
+            claimCandidate = state.nearbySpawns.firstOrNull { it.id == spawn.id },
+            claimError = null,
+        )
+    }
+
+    fun cancelSpawnClaim() = mutableState.update { it.copy(claimCandidate = null, claimError = null) }
 
     fun confirmSpawnClaim() = viewModelScope.launch {
-        val spawn = mutableState.value.claimCandidate ?: return@launch
-        val activityId = mutableState.value.activityId ?: return@launch
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(activityError = "Please sign in again to claim a find.", claimCandidate = null) }
-        mutableState.update { it.copy(claimCandidate = null, activityError = null) }
+        val current = mutableState.value
+        val spawn = current.claimCandidate ?: return@launch
+        val activityId = current.activityId ?: return@launch
+        if (current.claimBusy || current.activityStatus != "active" ||
+            spawn.locked || spawn.available == false) return@launch
+        val epoch = sessionEpoch
+        nearbyJob?.cancel()
+        mutableState.update { it.copy(claimBusy = true, nearbyLoading = false, claimError = null) }
         try {
-            repository.claimSpawn(token, spawn.id, activityId)
-            refreshInventory(token)
-            val current = mutableState.value
-            if (current.lastLatitude != null && current.lastLongitude != null) {
-                val spawns = repository.nearbySpawns(token, current.lastLatitude, current.lastLongitude)
-                mutableState.update { it.copy(nearbySpawns = spawns, toastMessage = "${spawn.item} added to your pack") }
+            val token = repository.restoreToken() ?: return@launch
+            apiCall { repository.claimSpawn(token, spawn.id, activityId) }
+                .onSuccess {
+                    mutableState.update { state -> state.copy(
+                        claimCandidate = null,
+                        nearbySpawns = state.nearbySpawns.filterNot { it.id == spawn.id },
+                        toastMessage = "${spawn.item} added to your pack",
+                    ) }
+                    refreshInventory(token)
+                }
+                .onFailure { error ->
+                    if (sessionEpoch == epoch) mutableState.update { it.copy(claimError = error.userMessage()) }
+                }
+        } finally {
+            if (sessionEpoch == epoch) {
+                mutableState.update { it.copy(claimBusy = false) }
+                refreshNearbySpawns()
             }
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            if (expireSession(error)) return@launch
-            mutableState.update { it.copy(activityError = error.userMessage()) }
         }
     }
 

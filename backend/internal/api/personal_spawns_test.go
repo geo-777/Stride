@@ -125,8 +125,14 @@ func TestClaimedPublicSpawnDisappearsOnlyForClaimant(t *testing.T) {
 		result := decode[struct {
 			Items []Spawn `json:"items"`
 		}](t, call(t, h, "GET", "/spawns/nearby?latitude=12&longitude=77", token, nil))
-		if len(result.Items) != want {
-			t.Fatalf("nearby count %d want %d", len(result.Items), want)
+		count := 0
+		for _, item := range result.Items {
+			if item.ID == "shared" {
+				count++
+			}
+		}
+		if count != want {
+			t.Fatalf("shared nearby count %d want %d", count, want)
 		}
 	}
 }

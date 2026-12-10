@@ -4,6 +4,8 @@ Run this on the Android development device after configuring the HTTPS API and m
 
 The Motorola Edge 50 Fusion (Android 16) passed the USB debug smoke test for registration, starter selection, Trail opening, real GPS sample capture and sync, and finished activity history. Nine on-device instrumentation tests passed. The API flow used synthetic samples to check a claim from about 150 m away, feeding, and a battle between two disposable accounts. The outdoor distance, screen-off, and two-device UI checks below still need field validation.
 
+The collectible and motion update passed 13 USB instrumentation tests on the same phone. They cover native map pin taps, lock and claim states, hardware accelerometer samples, and a running preview beyond the public seed area using synthetic API samples. A short live GPS session also showed a private preview and its 500 m running requirement.
+
 ## Two-account core loop
 
 1. Register two accounts and choose different starters. Confirm both start at level 0 and cannot choose a second starter.
@@ -36,6 +38,8 @@ The Motorola Edge 50 Fusion (Android 16) passed the USB debug smoke test for reg
 - Confirm map provider and artwork attribution are accessible in the app.
 - Check loading, empty, offline, expired-session, and server-error states. Do not mistake empty data for a successful action.
 - Stop on a footpath and collect within the configured claim radius (default 200 m). Verify the movement warning and collection guard with actual device fixes.
+- Begin a fresh activity outside the public seed area. After the first fix syncs, tap the locked milestone preview and check the remaining verified distance. Cross the milestone, stop and wait for a fresh fix, then claim once. Verify that the preview unlocks, the claimed marker disappears, and a new locked preview appears.
+- Check the blue position dot against the rarity markers and their text labels. Tap a level-locked marker and check its level requirement.
 
 ## Release gate
 

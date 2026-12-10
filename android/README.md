@@ -52,3 +52,7 @@ adb -d shell am instrument -w com.stride.rpg.test/androidx.test.runner.AndroidJU
 Debug builds allow HTTP only to loopback for this workflow. Release clients require HTTPS. To exercise the API smoke test as well, start the local backend with `SPAWN_SEED_FILE=config/spawns.thrissur.json` and the default 200 m radius. Add `-e strideUsbApi true` after `am instrument -w` to opt in. This test creates disposable accounts and uploads explicitly synthetic samples through the API. It does not alter the phone's GPS provider.
 
 The Trail map follows fresh fixes and zooms in automatically. Panning suspends following until you tap **Follow location**. Past trails fit the route, and landscape places details beside the map. Tracking uses Fused Location Provider where available, with platform GPS as a fallback. Activity transitions supplement motion sensors where supported.
+
+While recording, the first usable fix reveals a locked preview of the next distance reward. Tap a collectible to see its rarity and any remaining requirements. The server unlocks the reward at the activity milestone and checks proximity and a confirmed stop before accepting a claim.
+
+Motion readings use the phone's linear acceleration sensor when available. Devices with only a raw accelerometer use gravity removal. GPS supplies distance, and the app uses steps, speed and activity transitions to interpret motion. A shake or tilt alone does not earn distance.

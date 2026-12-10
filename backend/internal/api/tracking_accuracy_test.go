@@ -39,6 +39,32 @@ func TestIntermittentStepSensorDoesNotRejectMovingSamples(t *testing.T) {
 	}
 }
 
+func TestOnFootGaitChangesKeepDistanceButCyclingDoesNot(t *testing.T) {
+	s := newTestServer()
+	h := s.Handler()
+	token := register(t, h, "gaitchange")
+	starter(t, h, token)
+	a := decode[Activity](t, call(t, h, "POST", "/activities/start", token, map[string]string{"mode": "running"}))
+	base := time.Now().Add(-60 * time.Second)
+	s.activities[a.ID].StartedAt = base
+	var points []any
+	for i, motion := range []string{"running", "walking", "running", "cycling", "running", "walking"} {
+		points = append(points, map[string]any{
+			"sequence": i, "timestamp": base.Add(time.Duration(i*10) * time.Second),
+			"latitude": 0, "longitude": float64(i) * 0.0001, "accuracy_m": 5, "motion": motion,
+		})
+	}
+	rr := call(t, h, "POST", "/activities/"+a.ID+"/samples", token, map[string]any{"samples": points})
+	if rr.Code != 200 {
+		t.Fatal(rr.Body.String())
+	}
+	got := s.activities[a.ID]
+	if got.VerifiedDistanceM != 33 || got.RoutePoints[3].ExcludedReason != "motion_mode_mismatch" ||
+		got.RoutePoints[4].ExcludedReason != "motion_mode_mismatch" || got.RoutePoints[5].ExcludedReason != "" {
+		t.Fatalf("foot gait change or cycling gate misclassified: %+v", got)
+	}
+}
+
 func TestWalkingIsNotStationaryForClaims(t *testing.T) {
 	s := newTestServer()
 	h := s.Handler()

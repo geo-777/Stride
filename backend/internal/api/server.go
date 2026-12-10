@@ -32,6 +32,7 @@ type userRecord struct {
 	User
 	passwordHash []byte
 	CombatRating int `json:"combat_rating"`
+	demo         bool
 }
 type Activity struct {
 	ID                    string       `json:"id"`
@@ -39,6 +40,7 @@ type Activity struct {
 	Status                string       `json:"status"`
 	VerifiedDistanceM     int          `json:"verified_distance_m"`
 	MilestonesAwarded     int          `json:"milestones_awarded"`
+	MilestoneDistanceM    int          `json:"milestone_distance_m,omitempty"`
 	DurationSeconds       int          `json:"duration_seconds"`
 	XP                    AwardedXP    `json:"xp_awarded"`
 	CharacterXPAwarded    int          `json:"character_xp_awarded"`
@@ -92,6 +94,7 @@ type Spawn struct {
 	Capacity          int             `json:"capacity"`
 	Remaining         int             `json:"remaining"`
 	ClaimedBy         map[string]bool `json:"-"`
+	demoOnly          bool
 }
 type itemDefinition struct {
 	Kind     string
@@ -146,6 +149,7 @@ type Server struct {
 	milestoneRotation    []string
 	spawns               map[string]*Spawn
 	configuredSpawns     map[string]Spawn
+	spawnConfig          SpawnConfig
 	claimRadiusM         float64
 	inventory            map[string]map[string]int
 	claims               map[string]map[string]bool
@@ -158,10 +162,19 @@ type Server struct {
 	friends              map[string]map[string]bool
 	friendRequests       map[string]map[string]bool
 	stateStore           store.Store
+	demoUserID           string
+	demoFindItem         string
 }
 
 func NewServer(secret []byte) *Server {
-	s := &Server{secret: append([]byte(nil), secret...), claimRadiusM: 200, users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, userXPRemainder: map[string]int{}, characterXPRemainder: map[string]int{}, milestoneRewardIndex: map[string]int{}, milestoneRotation: []string{"trail-snack", "iron-guard", "quick-strike"}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{"trail-snack": {Kind: "food", Rarity: "common", MinLevel: 0}, "iron-guard": {Kind: "armour", Card: true, Defense: 8, Rarity: "common", MinLevel: 0}, "quick-strike": {Kind: "move", Card: true, Attack: 3, Rarity: "common", MinLevel: 0}}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
+	s := &Server{secret: append([]byte(nil), secret...), users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, userXPRemainder: map[string]int{}, characterXPRemainder: map[string]int{}, milestoneRewardIndex: map[string]int{}, milestoneRotation: []string{"trail-snack", "iron-guard", "quick-strike"}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{
+		"trail-snack":  {Kind: "food", Rarity: "common"},
+		"iron-guard":   {Kind: "armour", Card: true, Defense: 8, Rarity: "common"},
+		"quick-strike": {Kind: "move", Card: true, Attack: 3, Rarity: "common"},
+		"moss-mail":    {Kind: "armour", Card: true, Defense: 10, Rarity: "uncommon", MinLevel: 2},
+		"wind-dash":    {Kind: "move", Card: true, Attack: 4, Rarity: "rare", MinLevel: 5},
+	}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
+	s.setSpawnConfigLocked(DefaultSpawnConfig())
 	return s
 }
 func (s *Server) SetStore(stateStore store.Store) { s.stateStore = stateStore }
@@ -276,9 +289,19 @@ func (s *Server) register(c *gin.Context) {
 		writeError(c, 409, "username is already taken")
 		return
 	}
-	u := &userRecord{User: User{ID: id("usr"), Username: in.Username}, passwordHash: hash}
+	u := s.createUserLocked(in.Username, hash)
+	token, err := s.issue(u.ID)
+	if err != nil {
+		writeError(c, 500, "could not create session")
+		return
+	}
+	c.JSON(201, gin.H{"user": u.User, "token": token})
+}
+
+func (s *Server) createUserLocked(username string, hash []byte) *userRecord {
+	u := &userRecord{User: User{ID: id("usr"), Username: username}, passwordHash: hash}
 	s.users[u.ID] = u
-	s.byName[key] = u.ID
+	s.byName[strings.ToLower(username)] = u.ID
 	s.inventory[u.ID] = map[string]int{}
 	s.claims[u.ID] = map[string]bool{}
 	s.itemLevels[u.ID] = map[string]int{}
@@ -287,12 +310,7 @@ func (s *Server) register(c *gin.Context) {
 	s.appliedKeys[u.ID] = map[string]bool{}
 	s.friends[u.ID] = map[string]bool{}
 	s.friendRequests[u.ID] = map[string]bool{}
-	token, err := s.issue(u.ID)
-	if err != nil {
-		writeError(c, 500, "could not create session")
-		return
-	}
-	c.JSON(201, gin.H{"user": u.User, "token": token})
+	return u
 }
 func (s *Server) login(c *gin.Context) {
 	var in struct {
@@ -307,7 +325,7 @@ func (s *Server) login(c *gin.Context) {
 	u := s.users[s.byName[strings.ToLower(in.Username)]]
 	var user User
 	var passwordHash []byte
-	if u != nil {
+	if s.accountEnabledLocked(u) {
 		user, passwordHash = u.User, append([]byte(nil), u.passwordHash...)
 	}
 	s.mu.Unlock()
@@ -387,7 +405,7 @@ func (s *Server) authenticate() gin.HandlerFunc {
 			return
 		}
 		s.mu.Lock()
-		_, ok := s.users[uid]
+		ok := s.accountEnabledLocked(s.users[uid])
 		s.mu.Unlock()
 		if !ok {
 			writeError(c, 401, "authentication required")
@@ -482,7 +500,8 @@ func (s *Server) startActivity(c *gin.Context) {
 			return
 		}
 	}
-	a := &Activity{ID: id("act"), Mode: in.Mode, Status: "active", NextSequence: 0, StartedAt: time.Now()}
+	a := &Activity{ID: id("act"), Mode: in.Mode, Status: "active", StartedAt: time.Now(),
+		MilestoneDistanceM: s.spawnConfig.milestoneDistance(in.Mode)}
 	s.activities[a.ID] = a
 	s.activityOwner[a.ID] = user
 	c.JSON(201, a)
@@ -616,7 +635,7 @@ func (s *Server) samples(c *gin.Context) {
 			if reason == "" && seconds > 0 && gpsSpeed >= 0 {
 				distanceExact += segment
 			}
-			if seconds >= 1 && gpsSpeed <= 0.5 && (p.SpeedMPS == nil || *p.SpeedMPS <= 0.5) && (p.StepsDelta == nil || *p.StepsDelta == 0) && p.Motion != "vehicle" && p.AccuracyM <= 25 && accuracy <= 25 {
+			if stoppedSegment(seconds, segment, gpsSpeed, accuracy, point) {
 				if stationarySince.IsZero() {
 					stationarySince = lastAt
 				}
@@ -632,7 +651,7 @@ func (s *Server) samples(c *gin.Context) {
 		seq++
 		lat, lon, lastAt, accuracy = p.Latitude, p.Longitude, p.Timestamp, p.AccuracyM
 	}
-	threshold := map[string]int{"walking": 300, "running": 500, "cycling": 1500}[a.Mode]
+	threshold := a.milestoneDistance()
 	newMilestones := int(distanceExact / float64(threshold))
 	earned := newMilestones - a.MilestonesAwarded
 	awardedItems := []string{}
@@ -640,13 +659,9 @@ func (s *Server) samples(c *gin.Context) {
 	if earned > 0 {
 		// Personal markers are remotely claimable; they are not navigation destinations.
 		user := uid(c)
-		for range earned {
-			index := s.milestoneRewardIndex[user]
-			item := s.milestoneRotation[index%len(s.milestoneRotation)]
-			if s.users[user].Level < s.items[item].MinLevel {
-				item = "trail-snack"
-			}
-			if spawn := s.placePersonalRewardLocked(user, a.ID, item, lat, lon, now); spawn != nil {
+		for earnedIndex := range earned {
+			item := s.nextMilestoneItemLocked(user)
+			if spawn := s.milestoneSpawnLocked(user, a.ID, item, (a.MilestonesAwarded+earnedIndex+1)*threshold, lat, lon, now, true); spawn != nil {
 				spawnedItems = append(spawnedItems, spawn.ID)
 			} else {
 				s.inventory[user][item]++
@@ -657,12 +672,21 @@ func (s *Server) samples(c *gin.Context) {
 		a.MilestonesAwarded = newMilestones
 	}
 	a.NextSequence, a.LastLat, a.LastLon, a.LastAt, a.verifiedDistanceExact = seq, lat, lon, lastAt, distanceExact
+	if accuracy <= 50 && len(routePoints) > 0 && sampleSignalReason(a.Mode, routePoints[len(routePoints)-1]) == "" {
+		user := uid(c)
+		s.milestoneSpawnLocked(user, a.ID, s.nextMilestoneItemLocked(user), (newMilestones+1)*threshold, lat, lon, now, false)
+		if accuracy <= 25 {
+			if spawn := s.placeDemoFindLocked(user, a.ID, lat, lon, now); spawn != nil {
+				spawnedItems = append(spawnedItems, spawn.ID)
+			}
+		}
+	}
 	a.LastAccuracyM = accuracy
 	a.StationarySince = stationarySince
 	a.VerifiedDistanceM = int(distanceExact)
 	s.retainRoutePointsLocked(uid(c), a, routePoints)
-	stationaryReady := !stationarySince.IsZero() && time.Since(stationarySince) >= 3*time.Second && time.Since(lastAt) <= 30*time.Second
-	c.JSON(200, gin.H{"next_sequence": a.NextSequence, "verified_distance_m": a.VerifiedDistanceM, "milestone_rewards_awarded": earned, "items_awarded": awardedItems, "spawns_created": spawnedItems, "excluded_samples": excluded, "route_truncated": a.RouteTruncated, "stationary_ready": stationaryReady})
+	stationaryReady := activityStationaryReady(a, now)
+	c.JSON(200, gin.H{"next_sequence": a.NextSequence, "verified_distance_m": a.VerifiedDistanceM, "milestone_rewards_awarded": earned, "items_awarded": awardedItems, "spawns_created": spawnedItems, "excluded_samples": excluded, "route_truncated": a.RouteTruncated, "stationary_ready": stationaryReady, "next_milestone_distance_m": (newMilestones + 1) * threshold, "distance_remaining_m": (newMilestones+1)*threshold - a.VerifiedDistanceM})
 }
 
 func validMotion(motion string) bool {
@@ -678,7 +702,7 @@ func sampleSignalReason(mode string, p RoutePoint) string {
 	if p.Motion == "vehicle" {
 		return "vehicle_motion"
 	}
-	if p.Motion != "" && p.Motion != "unknown" && p.Motion != mode {
+	if p.Motion != "" && p.Motion != "unknown" && p.Motion != mode && !(footMotion(mode) && footMotion(p.Motion)) {
 		return "motion_mode_mismatch"
 	}
 	if p.SpeedMPS != nil && *p.SpeedMPS > 12 {
@@ -688,6 +712,10 @@ func sampleSignalReason(mode string, p RoutePoint) string {
 		return "no_steps_detected"
 	}
 	return ""
+}
+
+func footMotion(mode string) bool {
+	return mode == "walking" || mode == "running"
 }
 func (s *Server) retainRoutePointsLocked(user string, a *Activity, points []RoutePoint) {
 	if len(points) > maxRoutePointsPerActivity {
@@ -1173,13 +1201,33 @@ func (s *Server) nearby(c *gin.Context) {
 	user := uid(c)
 	items := []gin.H{}
 	now := time.Now()
+	activity := s.activeActivityLocked(user)
 	for _, spawn := range s.spawns {
-		if !spawn.ExpiresAt.After(now) || spawn.Remaining < 1 || spawn.ClaimedBy[user] || (spawn.OwnerID != "" && spawn.OwnerID != user) || haversine(lat, lon, spawn.Lat, spawn.Lon) > 5000 {
+		if !s.spawnEnabledLocked(spawn) || !spawn.ExpiresAt.After(now) || spawn.Remaining < 1 || spawn.ClaimedBy[user] || (spawn.OwnerID != "" && spawn.OwnerID != user) || haversine(lat, lon, spawn.Lat, spawn.Lon) > s.spawnConfig.NearbyRadiusM {
 			continue
 		}
-		items = append(items, gin.H{"id": spawn.ID, "item": spawn.Item, "latitude": spawn.Lat, "longitude": spawn.Lon, "min_user_level": spawn.MinLevel, "required_distance_m": spawn.RequiredDistanceM, "remaining": spawn.Remaining, "locked": s.users[user].Level < max(spawn.MinLevel, s.items[spawn.Item].MinLevel), "rarity": s.items[spawn.Item].Rarity, "personal": spawn.OwnerID != "", "expires_at": spawn.ExpiresAt})
+		reason, distance := s.collectionAvailabilityLocked(user, spawn, activity, now)
+		boundActivity := s.activities[spawn.ActivityID]
+		preview := spawn.OwnerID == user && boundActivity != nil && boundActivity.VerifiedDistanceM < spawn.RequiredDistanceM
+		definition := s.items[spawn.Item]
+		minLevel := max(spawn.MinLevel, definition.MinLevel)
+		items = append(items, gin.H{
+			"id": spawn.ID, "item": spawn.Item, "item_type": definition.Kind, "rarity": definition.Rarity,
+			"latitude": spawn.Lat, "longitude": spawn.Lon, "distance_m": distance,
+			"preview": preview, "personal": spawn.OwnerID != "",
+			"available": reason == "", "unavailable_reason": reason,
+			"min_user_level": minLevel, "required_distance_m": spawn.RequiredDistanceM,
+			"remaining": spawn.Remaining, "locked": s.users[user].Level < minLevel, "expires_at": spawn.ExpiresAt,
+		})
 	}
-	c.JSON(200, gin.H{"items": items, "claim_radius_m": s.claimRadiusM})
+	verified, next, remaining := 0, 0, 0
+	if activity != nil {
+		threshold := activity.milestoneDistance()
+		verified = activity.VerifiedDistanceM
+		next = (activity.MilestonesAwarded + 1) * threshold
+		remaining = max(0, next-verified)
+	}
+	c.JSON(200, gin.H{"items": items, "claim_radius_m": s.claimRadiusM, "stationary_ready": activityStationaryReady(activity, now), "verified_distance_m": verified, "next_milestone_distance_m": next, "distance_remaining_m": remaining})
 }
 
 func (s *Server) claim(c *gin.Context) {
@@ -1194,7 +1242,7 @@ func (s *Server) claim(c *gin.Context) {
 	defer s.mu.Unlock()
 	user := uid(c)
 	spawn := s.spawns[c.Param("id")]
-	if spawn == nil || (spawn.OwnerID != "" && spawn.OwnerID != user) {
+	if spawn == nil || !s.spawnEnabledLocked(spawn) || (spawn.OwnerID != "" && spawn.OwnerID != user) {
 		writeError(c, 404, "spawn not found")
 		return
 	}
@@ -1215,20 +1263,20 @@ func (s *Server) claim(c *gin.Context) {
 		writeError(c, 409, "an active eligible activity is required")
 		return
 	}
-	if activity.VerifiedDistanceM < spawn.RequiredDistanceM || time.Since(activity.LastAt) > 5*time.Minute || activity.LastAt.IsZero() || activity.LastAccuracyM > 50 || haversine(activity.LastLat, activity.LastLon, spawn.Lat, spawn.Lon) > s.claimRadiusM {
-		writeError(c, 409, "activity distance or proximity requirement not met")
-		return
-	}
-	if activity.StationarySince.IsZero() || time.Since(activity.StationarySince) < 3*time.Second || time.Since(activity.LastAt) > 30*time.Second {
-		writeError(c, 409, "stationary interaction is required; stop and wait for a fresh GPS fix")
-		return
-	}
-	if s.users[user].Level < spawn.MinLevel {
-		writeError(c, 403, "user level requirement not met")
-		return
-	}
-	if s.users[user].Level < s.items[spawn.Item].MinLevel {
-		writeError(c, 403, "item level requirement not met")
+	if reason, _ := s.collectionAvailabilityLocked(user, spawn, activity, time.Now()); reason != "" {
+		messages := map[string]string{
+			"distance_required":       "activity distance requirement not met",
+			"fresh_location_required": "a fresh accurate GPS fix is required",
+			"outside_radius":          "activity proximity requirement not met",
+			"stop_required":           "stationary interaction is required; stop and wait for fresh GPS fixes",
+			"level_required":          "user level requirement not met",
+			"activity_required":       "an active eligible activity is required",
+		}
+		status := 409
+		if reason == "level_required" {
+			status = 403
+		}
+		c.JSON(status, gin.H{"error": messages[reason], "unavailable_reason": reason})
 		return
 	}
 	if _, exists := s.items[spawn.Item]; !exists {

@@ -11,11 +11,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.doOnLayout
@@ -24,8 +29,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.stride.rpg.data.ActivitySample
 import com.stride.rpg.model.NearbySpawn
+import com.stride.rpg.model.itemDisplayName
 import org.maplibre.android.MapLibre
+import org.maplibre.android.annotations.Marker
 import org.maplibre.android.annotations.MarkerOptions
+import org.maplibre.android.annotations.Icon
+import org.maplibre.android.annotations.IconFactory
+import org.maplibre.android.annotations.Polyline
 import org.maplibre.android.annotations.PolylineOptions
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -33,6 +43,16 @@ import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.PropertyFactory.circleColor
+import org.maplibre.android.style.layers.PropertyFactory.circleRadius
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.Feature
+import org.maplibre.geojson.Point
 import org.maplibre.android.maps.MapLibreMapOptions
 import org.maplibre.android.module.http.HttpRequestImpl
 import okhttp3.Cache
@@ -60,7 +80,8 @@ internal fun TrailMap(
         controller.render()
     }
 
-    Box(modifier.clip(RoundedCornerShape(22.dp))) {
+    val mapStatus = if (controller.ready) "Trail map ready" else "Loading trail map"
+    Box(modifier.clip(RoundedCornerShape(22.dp)).semantics { stateDescription = mapStatus }) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { controller.createView() },
@@ -99,7 +120,10 @@ private class TrailMapController(
     onSpawnSelected: (String) -> Unit,
 ) {
     private val appContext = context.applicationContext
-    private val styleLoaded = AtomicBoolean(false)
+    var ready by mutableStateOf(false)
+        private set
+    private var locationSource: GeoJsonSource? = null
+    private val collectibleIcons = mutableMapOf<CollectibleMarker, Icon>()
     private val destroyed = AtomicBoolean(false)
     private var mapView: MapView? = null
     private var map: MapLibreMap? = null
@@ -113,8 +137,18 @@ private class TrailMapController(
     private val camera = MapCameraPolicy()
     private var live = true
     private var renderedRoute: List<ActivitySample>? = null
-    private var renderedSpawns: List<NearbySpawn>? = null
+    private var routeCoordinates = emptyList<LatLng>()
+    private var routeLine: Polyline? = null
+    private var renderedSpawns = emptyList<SpawnAnnotation>()
+    private var collectibleMarkers = emptyList<Marker>()
     private var renderedPoint: MapPoint? = null
+
+    private data class SpawnAnnotation(
+        val id: String,
+        val item: String,
+        val point: MapPoint,
+        val appearance: CollectibleMarker,
+    )
 
     fun createView(): MapView {
         StrideMapNetwork.configure(appContext)
@@ -124,7 +158,10 @@ private class TrailMapController(
             mapView = view
             camera.recenter()
             renderedRoute = null
-            renderedSpawns = null
+            routeCoordinates = emptyList()
+            routeLine = null
+            renderedSpawns = emptyList()
+            collectibleMarkers = emptyList()
             renderedPoint = null
             view.doOnLayout { render() }
             view.onCreate(null)
@@ -138,9 +175,17 @@ private class TrailMapController(
                 readyMap.addOnCameraMoveStartedListener { reason ->
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) camera.gesture()
                 }
-                readyMap.setStyle(styleUrl) {
+                val style = Style.Builder()
+                if (styleUrl.startsWith("{")) style.fromJson(styleUrl) else style.fromUri(styleUrl)
+                readyMap.setStyle(style) { loadedStyle ->
                     if (destroyed.get()) return@setStyle
-                    styleLoaded.set(true)
+                    locationSource = GeoJsonSource("stride-location").also(loadedStyle::addSource)
+                    loadedStyle.addLayer(CircleLayer("stride-location-dot", "stride-location").withProperties(
+                        circleColor(0xFF1976D2.toInt()),
+                        circleRadius(7f),
+                        circleStrokeColor(0xFFFFFFFF.toInt()),
+                        circleStrokeWidth(2.5f),
+                    ))
                     readyMap.uiSettings.isAttributionEnabled = true
                     readyMap.uiSettings.isLogoEnabled = true
                     readyMap.setPrefetchZoomDelta(0)
@@ -151,6 +196,7 @@ private class TrailMapController(
                             true
                         } else false
                     }
+                    ready = true
                     render()
                 }
             }
@@ -174,31 +220,40 @@ private class TrailMapController(
 
     fun render() {
         val currentMap = map ?: return
-        if (!styleLoaded.get() || destroyed.get()) return
-        val routeCoordinates = route
-            .filter { MapPoint(it.latitude, it.longitude).isValid }
-            .sortedBy { it.sequence }
-            .map { LatLng(it.latitude, it.longitude) }
-        val point = latitude?.let { lat -> longitude?.let { MapPoint(lat, it) } }?.takeIf { it.isValid }
-        // Compose may recompose every second for timers. Avoid rebuilding all annotations
-        // unless their data changes, and never move the camera for an unchanged fix.
-        if (renderedRoute != route || renderedSpawns != spawns || renderedPoint != point) {
-            currentMap.removeAnnotations()
-            if (routeCoordinates.size >= 2) {
+        if (!ready || destroyed.get()) return
+        if (renderedRoute != route) {
+            routeCoordinates = route
+                .filter { MapPoint(it.latitude, it.longitude).isValid }
+                .sortedBy { it.sequence }
+                .map { LatLng(it.latitude, it.longitude) }
+            routeLine?.let(currentMap::removePolyline)
+            routeLine = if (routeCoordinates.size >= 2) {
                 currentMap.addPolyline(PolylineOptions().addAll(routeCoordinates).color(0xFF3B8F08.toInt()).width(5f))
-            }
-            if (point != null) {
-                currentMap.addMarker(MarkerOptions().position(LatLng(point.latitude, point.longitude)).title("Latest recorded GPS fix"))
-            }
-            spawns.filter { MapPoint(it.latitude, it.longitude).isValid }.forEach { spawn ->
-                currentMap.addMarker(
-                    MarkerOptions().position(LatLng(spawn.latitude, spawn.longitude))
-                        .title(spawn.item.replace('-', ' ')).snippet(spawn.id),
-                )
-            }
+            } else null
             renderedRoute = route
-            renderedSpawns = spawns
+        }
+        val point = latitude?.let { lat -> longitude?.let { MapPoint(lat, it) } }?.takeIf { it.isValid }
+        if (renderedPoint != point) {
+            val feature = point?.let { Feature.fromGeometry(Point.fromLngLat(it.longitude, it.latitude)) }
+            locationSource?.setGeoJson(FeatureCollection.fromFeatures(listOfNotNull(feature)))
             renderedPoint = point
+        }
+        // Readiness changes and GPS updates must not recreate collectible annotations.
+        val spawnAnnotations = spawns.mapNotNull { spawn ->
+            val coordinate = MapPoint(spawn.latitude, spawn.longitude)
+            if (coordinate.isValid) SpawnAnnotation(spawn.id, spawn.item, coordinate, spawn.marker()) else null
+        }.sortedBy { it.id }
+        if (renderedSpawns != spawnAnnotations) {
+            currentMap.removeAnnotations(collectibleMarkers)
+            collectibleMarkers = currentMap.addMarkers(spawnAnnotations.map { annotation ->
+                val icon = collectibleIcons.getOrPut(annotation.appearance) {
+                    IconFactory.getInstance(appContext)
+                        .fromBitmap(annotation.appearance.bitmap(appContext.resources.displayMetrics.density))
+                }
+                MarkerOptions().position(LatLng(annotation.point.latitude, annotation.point.longitude))
+                    .icon(icon).title(itemDisplayName(annotation.item)).snippet(annotation.id)
+            })
+            renderedSpawns = spawnAnnotations
         }
         val target = if (live) point else routeCoordinates.lastOrNull()?.let { MapPoint(it.latitude, it.longitude) }
         val view = mapView ?: return
@@ -243,7 +298,9 @@ private class TrailMapController(
         mapView?.onDestroy()
         mapView = null
         map = null
-        styleLoaded.set(false)
+        ready = false
+        locationSource = null
+        collectibleIcons.clear()
     }
 }
 

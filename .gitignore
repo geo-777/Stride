@@ -4,6 +4,7 @@ local.properties
 .idea/
 *.iml
 .env
+.env.demo.local
 *.jks
 *.keystore
 backend/coverage.out
