@@ -183,10 +183,16 @@ func TestActivityOwnershipBatchAtomicityAndIdempotentFinish(t *testing.T) {
 		t.Fatalf("finish retry changed rewards: first=%+v retry=%+v", summary, retrySummary)
 	}
 	list := call(t, h, "GET", "/activities", other, nil)
-	var activities []Activity
-	activities = decode[[]Activity](t, list)
-	if len(activities) != 0 {
-		t.Fatalf("foreign activity leaked: %+v", activities)
+	var activityPage struct {
+		Items      []Activity `json:"items"`
+		NextCursor string     `json:"next_cursor"`
+	}
+	activityPage = decode[struct {
+		Items      []Activity `json:"items"`
+		NextCursor string     `json:"next_cursor"`
+	}](t, list)
+	if len(activityPage.Items) != 0 {
+		t.Fatalf("foreign activity leaked: %+v", activityPage.Items)
 	}
 }
 

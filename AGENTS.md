@@ -1,25 +1,43 @@
 # Repository Guidelines
 
-## Project Structure & Module Organization
+## Session Context & User Constraints
 
-This repository is currently a planning repository for a native Android fitness RPG. `context.md` is the product and architecture reference; `todo.md` is the phased implementation checklist. Application source, tests, and assets have not been added yet. As implementation begins, keep Android/Kotlin code, backend/Go code, database migrations, tests, and licensed assets in clearly named component directories, and update the context and TODO when decisions change.
+Stride is a native Android fitness RPG. Read `context.md` for product rules and `todo.md` for the roadmap; unchecked tasks may already have partial implementation. Verify source and test evidence before changing task status.
 
-## Build, Test, and Development Commands
+The user requested a main orchestrator with subagents and subsequently asked to **pause after current tasks finish**. Finish only in-flight changes and checks, then stop. Resume new implementation only when requested. An instruction to update documentation does not cancel the pause.
 
-There are no build or test commands configured yet: the Android and Go projects have not been initialized. Once they exist, document their canonical commands here and in their component READMEs. Typical project commands may include `./gradlew test` for Android and `go test ./...` for Go; use them only after the corresponding project is set up.
+- Do not launch the application or build/test Android here; frontend validation happens on another device.
+- Add and run meaningful backend tests only.
+- Ask before installing tools or frontend dependencies. Necessary backend dependencies are authorized; sandbox escalation may still require approval.
+- Preserve user changes and coordinate file ownership between agents.
 
-## Coding Style & Naming Conventions
+## Project Structure & Architecture
 
-Follow the language and framework conventions selected in `context.md`: Kotlin and Jetpack Compose on Android, Go with Gin on the backend, and PostgreSQL/PostGIS for persistence. Keep modules aligned with the documented responsibilities (auth/users, activity validation, progression, spawns, inventory, combat, and social features). Use standard formatters (`ktlint` or the project’s Kotlin formatter, and `gofmt` for Go); add lint rules when each codebase is initialized. Name tests after the behavior they cover and keep API units and error conventions consistent.
+- `android/`: Kotlin/Compose app, StateFlow ViewModel, HTTP repository, Keystore token storage, foreground tracking, SQLite sample queue, and map/game screens.
+- `backend/`: Go/Gin APIs, tests, PostgreSQL store, and migrations.
+- `SKILLS/ANDROID-SKILL.md`: requested Android architecture guidance. Its referenced supplementary files are absent.
+- `SKILLS/duolingo-DESIGN.md`: requested playful design reference; no root `design.md` exists.
+- `assets/`: licensed companion artwork and attribution manifest.
+- `docs/`: device acceptance checklist and demo script.
 
-## Testing Guidelines
+The server owns distance validation, rewards, inventory, claims, and combat. PostgreSQL currently persists a versioned JSONB aggregate under a row lock; this serializes requests. The normalized PostGIS schema is not the active runtime store. Do not describe the prototype as production-ready.
 
-No test framework or coverage threshold is established yet. Add unit and integration tests alongside each implementation, then record the chosen frameworks and commands here. Prioritize reward deduplication, activity sample validation, spawn claim concurrency, inventory constraints, authorization, and server-authoritative battle rules. Test movement classification on real devices and document device-specific limitations.
+Latest backend work adds battle inbox, private route history, motion exclusion reasons, stationary claim checks, and mixed milestone rewards. Android now captures bounded motion evidence and account-scoped local routes. Play Services activity transitions, session refresh/revocation, normalized persistence, and device acceptance remain open. Consult component READMEs before resuming.
 
-## Commit & Pull Request Guidelines
+## Development & Verification
 
-The available Git history contains one imperative, sentence-case commit (`Add project context and development TODO for Fitness RPG`); follow that concise imperative style. Pull requests should summarize user-visible behavior, link relevant TODO items or issues, list validation performed, and include screenshots or a short recording for UI changes. Call out schema/API changes and any asset license or attribution updates.
+From the repository root:
 
-## Security, Privacy & Configuration
+- `make test-backend`: backend suite with Go race detection.
+- `make vet-backend`: Go static analysis.
+- `STRIDE_TEST_DATABASE_URL`: enables optional PostgreSQL tests using isolated schemas; use a dedicated test database.
 
-Never commit credentials, signing keys, tokens, or production location data. Use local environment configuration and provide sanitized templates for required settings. Treat the server as authoritative for distance rewards, inventory changes, claims, and combat. Protect precise route/location data and verify asset redistribution terms before adding assets; record source, license, and required credit in an asset manifest.
+Earlier backend suites and disposable PostgreSQL restart/rollback tests passed. Recheck changed backend code; those results do not validate subsequent edits or Android behavior. Never infer device acceptance from source inspection.
+
+## Style, Configuration & Assets
+
+Use `gofmt` for Go and standard Kotlin formatting. Keep UI state separate from network and sensor effects. Test ownership, retries, concurrency, and failure recovery rather than mirroring implementation.
+
+Android requires a reachable HTTPS API via `STRIDE_API_BASE_URL`. The user selected OpenStreetMap public tiles: retain attribution, app identification, caching, and no bulk/offline tile downloads. Standard OSM tiles require no API key.
+
+Keep credentials, signing keys, and real route data out of Git. Preserve Twemoji attribution and license records when adapting artwork. Use concise imperative commit subjects; PRs should describe behavior, validation, remaining limitations, and relevant TODO items.

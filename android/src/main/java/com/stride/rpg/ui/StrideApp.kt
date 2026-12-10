@@ -6,7 +6,6 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -70,12 +68,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -333,14 +329,40 @@ private fun HomeScreen(state: StrideUiState, modifier: Modifier, onStart: () -> 
                 Row(Modifier.fillMaxWidth().padding(17.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFFFFF3CB)), contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Inventory2, null, tint = Color(0xFF9A6A00)) }
                     Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
-                        Text("Preview pack", color = Ink, fontWeight = FontWeight.ExtraBold)
-                        Text("Sample items · inventory sync not connected", color = Muted, fontSize = 12.sp)
+                        Text("Your trail pack", color = Ink, fontWeight = FontWeight.ExtraBold)
+                        Text("${state.inventory.sumOf { it.quantity }} items · synced from your account", color = Muted, fontSize = 12.sp)
                     }
                     Text("OPEN", color = LeafDeep, fontSize = 11.sp, fontWeight = FontWeight.Black)
                 }
             }
         }
-        item { Text("Activity totals will appear here after tracking and history sync are connected.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+        item {
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Column(Modifier.fillMaxWidth().padding(17.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("THIS WEEK", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            Text("Your miles, your rhythm.", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                        TextButton(onClick = onStart) { Text("GO OUT", color = LeafDeep, fontWeight = FontWeight.Black) }
+                    }
+                    when {
+                        state.weeklyStatsLoading -> CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(22.dp).padding(top = 4.dp))
+                        state.weeklyStatsError != null -> Text("Weekly totals unavailable · ${state.weeklyStatsError}", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+                        state.weeklyStats != null -> {
+                            val stats = state.weeklyStats
+                            Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StatTile("${stats.activities}", "OUTINGS", Icons.Rounded.Explore, LeafDeep, Modifier.weight(1f))
+                                StatTile(formatDistance(stats.verifiedDistanceM), "VERIFIED", Icons.Rounded.Map, Sky, Modifier.weight(1f))
+                                StatTile("${stats.xpAwarded}", "XP EARNED", Icons.Rounded.Star, Sun, Modifier.weight(1f))
+                            }
+                            Text("Walk ${stats.byMode["walking"] ?: 0}  ·  Run ${stats.byMode["running"] ?: 0}  ·  Ride ${stats.byMode["cycling"] ?: 0}", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+                        }
+                        else -> Text("No completed outings in the last 7 days yet.", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -360,6 +382,7 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
         val permissions = buildList {
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (Build.VERSION.SDK_INT >= 29) add(Manifest.permission.ACTIVITY_RECOGNITION)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (resume) viewModel.markResumeAfterPermission()
@@ -383,7 +406,7 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             Text("Choose your kind of trail", color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Black)
             Text("Location is used only while you record. Your live route is private.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
-        item { TrailMapCard() }
+        item { TrailMapCard(state, viewModel) }
         if (state.nearbySpawns.isNotEmpty()) {
             item {
                 Text("NEARBY FINDS · FROM THE SERVER", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
@@ -419,6 +442,7 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
                         color = Muted, fontSize = 12.sp,
                     )
                     if (state.activityStatus == "finished") Text("+XP is included in your account total", color = LeafDeep, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    state.excludedRewardReason?.let { reason -> Text("Some GPS points did not count toward rewards: ${reason.replace('_', ' ')}.", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 5.dp)) }
                     state.activityError?.let { error -> Text(error, color = Color(0xFFB3261E), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)) }
                     Spacer(Modifier.height(14.dp))
                     val requestLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
@@ -469,6 +493,33 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
             }
             Text("No sprinting to spawns. Pull over or step aside before interacting.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 28.dp, top = 3.dp))
         }
+        item {
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("YOUR RECENT TRAILS", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            Text("Every outing counts.", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                        TextButton(onClick = { viewModel.refreshActivityData() }) { Text("REFRESH", color = LeafDeep, fontWeight = FontWeight.Black) }
+                    }
+                    if (state.selectedHistoryActivityId != null) TextButton(onClick = viewModel::showLiveRoute) { Text("SHOW LIVE TRAIL", color = LeafDeep, fontWeight = FontWeight.Bold) }
+                    state.historyError?.let { Text(it, color = Color(0xFFB3261E), fontSize = 11.sp) }
+                    if (state.historyLoading && state.activityHistory.isEmpty()) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(22.dp).padding(top = 6.dp))
+                    if (!state.historyLoading && state.activityHistory.isEmpty() && state.historyError == null) Text("Finished trails will show up here after your first outing.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                    state.activityHistory.take(8).forEach { outing ->
+                        Row(Modifier.fillMaxWidth().clickable { viewModel.showActivityRoute(outing.id) }.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("${outing.mode.replaceFirstChar { it.uppercase() }} · ${formatDistance(outing.verifiedDistanceM)}", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("${outing.startedAt.take(10)} · ${outing.durationSeconds / 60} min · +${outing.xpAwarded} XP", color = Muted, fontSize = 11.sp)
+                            }
+                            Text(if (state.selectedHistoryActivityId == outing.id) "SHOWING" else "ROUTE", color = LeafDeep, fontSize = 9.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                    if (state.routeLoading) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
         item { Text("GPS fixes are saved on this device first, then uploaded for server verification. Approximate local distance is not a reward.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
     }
 }
@@ -497,31 +548,24 @@ private fun NearbySpawnCard(spawn: NearbySpawn, state: StrideUiState, viewModel:
 private fun formatDistance(meters: Int): String = if (meters >= 1_000) "${"%.2f".format(meters / 1_000.0)} km" else "$meters m"
 
 @Composable
-private fun TrailMapCard() {
-    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color(0xFFE9F2E1))) {
-        Box(Modifier.fillMaxWidth().height(225.dp)) {
-            Canvas(Modifier.fillMaxSize()) {
-                val road = Color(0xFFD5E1CD)
-                val path1 = Path().apply { moveTo(size.width * .06f, size.height * .68f); cubicTo(size.width * .33f, size.height * .45f, size.width * .38f, size.height * .9f, size.width * .98f, size.height * .23f) }
-                val path2 = Path().apply { moveTo(size.width * .22f, -10f); cubicTo(size.width * .3f, size.height * .32f, size.width * .75f, size.height * .33f, size.width * .84f, size.height * 1.1f) }
-                drawPath(path1, Color.White, style = Stroke(width = 18f, cap = StrokeCap.Round))
-                drawPath(path1, road, style = Stroke(width = 3f, cap = StrokeCap.Round))
-                drawPath(path2, Color.White, style = Stroke(width = 13f, cap = StrokeCap.Round))
-                drawPath(path2, road, style = Stroke(width = 2f, cap = StrokeCap.Round))
-                listOf(Offset(size.width * .14f, size.height * .25f), Offset(size.width * .72f, size.height * .2f), Offset(size.width * .64f, size.height * .72f), Offset(size.width * .92f, size.height * .56f)).forEachIndexed { index, point ->
-                    val color = if (index == 2) Sun else Leaf
-                    drawCircle(Color.White, radius = 20f, center = point)
-                    drawCircle(color, radius = 15f, center = point)
-                    drawCircle(Color.White, radius = 4f, center = point)
-                }
-                drawCircle(Color(0x333B8F08), 22f, Offset(size.width * .45f, size.height * .54f))
-                drawCircle(LeafDeep, 9f, Offset(size.width * .45f, size.height * .54f))
-                drawCircle(Color.White, 3f, Offset(size.width * .45f, size.height * .54f))
+private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
+    val uriHandler = LocalUriHandler.current
+    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(Modifier.fillMaxWidth().padding(8.dp)) {
+            TrailMap(
+                route = state.routePoints,
+                spawns = state.nearbySpawns,
+                currentLatitude = if (state.selectedHistoryActivityId == null) state.lastLatitude else null,
+                currentLongitude = if (state.selectedHistoryActivityId == null) state.lastLongitude else null,
+                styleUrl = com.stride.rpg.BuildConfig.MAP_STYLE_URL,
+                onSpawnSelected = { id -> state.nearbySpawns.firstOrNull { it.id == id }?.let(viewModel::requestSpawnClaim) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(com.stride.rpg.BuildConfig.MAP_ATTRIBUTION, color = Muted, fontSize = 10.sp, modifier = Modifier.weight(1f).clickable { uriHandler.openUri("https://www.openstreetmap.org/copyright") })
+                Text("Report a map issue", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { uriHandler.openUri("https://www.openstreetmap.org/fixthemap") })
             }
-            Row(Modifier.align(Alignment.TopStart).padding(14.dp).clip(RoundedCornerShape(30.dp)).background(Color.White).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Map, null, tint = LeafDeep, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("PARK LOOP", color = Ink, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
-            }
-            Text("Preview map · demo pins", color = Muted, fontSize = 10.sp, modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp))
+            Text(if (state.routePoints.isEmpty()) "Your GPS route appears here while you record." else "GPS route · private to your account.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
         }
     }
 }
@@ -538,6 +582,7 @@ private fun ModeButton(label: String, mode: ActivityMode, selected: ActivityMode
 @Composable
 private fun CompanionScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
     val character = requireNotNull(state.character)
+    val uriHandler = LocalUriHandler.current
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 18.dp, bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
         item {
             Text("YOUR LITTLE LEGEND", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
@@ -576,6 +621,13 @@ private fun CompanionScreen(state: StrideUiState, modifier: Modifier, viewModel:
         }
         items(state.inventory, key = { it.item }) { entry -> InventoryCard(entry, state, viewModel) }
         item { Text("Pack items and equipment are loaded from your account.", color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                Text("Companion art: Twemoji", color = LeafDeep, fontSize = 10.sp, modifier = Modifier.clickable { uriHandler.openUri("https://github.com/jdecked/twemoji") })
+                Text(" · ", color = Muted, fontSize = 10.sp)
+                Text("CC BY 4.0", color = LeafDeep, fontSize = 10.sp, modifier = Modifier.clickable { uriHandler.openUri("https://creativecommons.org/licenses/by/4.0/") })
+            }
+        }
     }
 }
 
@@ -629,6 +681,31 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
             Text("FRIENDLY DUEL", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
             Text("Play kind. Play clever.", color = Ink, fontSize = 26.sp, fontWeight = FontWeight.Black)
             Text("Server-run turns · 20 seconds per move", color = Muted, fontSize = 12.sp)
+        }
+        item {
+            Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Column(Modifier.fillMaxWidth().padding(15.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("DUELS FOR YOU", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            Text("Pick up where you left off.", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                        TextButton(onClick = { viewModel.refreshBattleInbox() }) { Text("REFRESH", color = LeafDeep, fontWeight = FontWeight.Black) }
+                    }
+                    state.battleInboxError?.let { Text(it, color = Color(0xFFB3261E), fontSize = 11.sp) }
+                    if (state.battleInboxLoading && state.battleInbox.isEmpty()) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(20.dp))
+                    if (!state.battleInboxLoading && state.battleInbox.isEmpty() && state.battleInboxError == null) Text("Your friend challenges will land here.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                    state.battleInbox.take(5).forEach { inboxBattle ->
+                        Row(Modifier.fillMaxWidth().clickable { viewModel.loadBattle(inboxBattle.id) }.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(when (inboxBattle.status) { "pending" -> "Waiting for a pal"; "active" -> "Duel in progress"; else -> "Duel complete" }, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text("${inboxBattle.id.take(10)} · ${inboxBattle.status.uppercase()}", color = Muted, fontSize = 10.sp)
+                            }
+                            Text("OPEN", color = LeafDeep, fontSize = 9.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                }
+            }
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -800,28 +877,12 @@ private fun ProgressTrack(progress: Float) {
     }
 }
 
-/** Small original geometric pal portrait; an intentional placeholder until licensed sprites are selected. */
 @Composable
 private fun BuddyPortrait(name: String, modifier: Modifier = Modifier) {
-    val fur = when (name) { "Bramble" -> Color(0xFF9A6948); "Pip" -> Color(0xFF8A7CC7); else -> Color(0xFFDA8748) }
-    val inner = when (name) { "Bramble" -> Color(0xFFEBC9A4); "Pip" -> Color(0xFFDAD3FB); else -> Color(0xFFF4C59A) }
-    Canvas(modifier.aspectRatio(1f)) {
-        val unit = size.minDimension
-        val cx = size.width / 2f
-        val cy = size.height / 2f
-        drawCircle(Color(0x22709A52), unit * .48f, Offset(cx, cy + unit * .02f))
-        val earL = Path().apply { moveTo(cx - unit*.28f, cy - unit*.12f); lineTo(cx - unit*.34f, cy - unit*.47f); quadraticTo(cx-unit*.05f, cy-unit*.42f, cx-unit*.05f, cy-unit*.15f); close() }
-        val earR = Path().apply { moveTo(cx + unit*.28f, cy - unit*.12f); lineTo(cx + unit*.34f, cy - unit*.47f); quadraticTo(cx+unit*.05f, cy-unit*.42f, cx+unit*.05f, cy-unit*.15f); close() }
-        drawPath(earL, fur); drawPath(earR, fur)
-        drawPath(Path().apply { moveTo(cx-unit*.25f, cy-unit*.19f); lineTo(cx-unit*.29f, cy-unit*.38f); quadraticTo(cx-unit*.12f, cy-unit*.34f, cx-unit*.1f, cy-unit*.18f); close() }, inner)
-        drawPath(Path().apply { moveTo(cx+unit*.25f, cy-unit*.19f); lineTo(cx+unit*.29f, cy-unit*.38f); quadraticTo(cx+unit*.12f, cy-unit*.34f, cx+unit*.1f, cy-unit*.18f); close() }, inner)
-        drawCircle(fur, unit*.34f, Offset(cx, cy+unit*.04f))
-        drawCircle(inner, unit*.22f, Offset(cx, cy+unit*.13f))
-        drawCircle(Ink, unit*.025f, Offset(cx-unit*.13f, cy+unit*.03f))
-        drawCircle(Ink, unit*.025f, Offset(cx+unit*.13f, cy+unit*.03f))
-        drawCircle(Ink, unit*.035f, Offset(cx, cy+unit*.13f))
-        drawLine(Ink, Offset(cx, cy+unit*.16f), Offset(cx-unit*.045f, cy+unit*.20f), unit*.012f, cap = StrokeCap.Round)
-        drawLine(Ink, Offset(cx, cy+unit*.16f), Offset(cx+unit*.045f, cy+unit*.20f), unit*.012f, cap = StrokeCap.Round)
-        drawCircle(Color.White.copy(alpha = .8f), unit*.035f, Offset(cx-unit*.20f, cy-unit*.04f))
+    val image = when (name) {
+        "Bramble" -> com.stride.rpg.R.drawable.companion_bear
+        "Pip" -> com.stride.rpg.R.drawable.companion_wolf
+        else -> com.stride.rpg.R.drawable.companion_fox
     }
+    androidx.compose.foundation.Image(painterResource(image), contentDescription = "$name, your Stride companion", modifier = modifier)
 }

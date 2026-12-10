@@ -16,8 +16,8 @@ func startAtPoint(t *testing.T, h http.Handler, token, mode string, lat, lon flo
 		t.Fatalf("start activity: %d %s", started.Code, started.Body.String())
 	}
 	activity := decode[Activity](t, started)
-	base := time.Now().UTC().Add(-time.Second)
-	points := []any{map[string]any{"sequence": 0, "timestamp": base, "latitude": lat, "longitude": lon, "accuracy_m": 5.0}}
+	base := time.Now().UTC().Add(-4 * time.Second)
+	points := []any{map[string]any{"sequence": 0, "timestamp": base, "latitude": lat, "longitude": lon, "accuracy_m": 5.0}, map[string]any{"sequence": 1, "timestamp": base.Add(3 * time.Second), "latitude": lat, "longitude": lon, "accuracy_m": 5.0}}
 	if rr := call(t, h, "POST", fmt.Sprintf("/activities/%s/samples", activity.ID), token, map[string]any{"samples": points}); rr.Code != 200 {
 		t.Fatalf("upload activity point: %d %s", rr.Code, rr.Body.String())
 	}
@@ -32,7 +32,7 @@ func TestSpawnClaimIsAtomicAndRequiresOwnedActiveActivity(t *testing.T) {
 	starter(t, h, two)
 	oneActivity := startAtPoint(t, h, one, "walking", 12, 77)
 	twoActivity := startAtPoint(t, h, two, "walking", 12, 77)
-	spawn := Spawn{ID: "one-capacity", Lat: 12, Lon: 77, Item: "trail-snack", Capacity: 1, ExpiresAt: time.Now().Add(time.Hour)}
+	spawn := Spawn{ID: "one-capacity", Lat: 12, Lon: 77, Item: "trail-snack", Capacity: 1, Vetted: true, ExpiresAt: time.Now().Add(time.Hour)}
 	if err := server.AddSpawn(spawn); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestCardUnlockUpgradeAndEquipValidation(t *testing.T) {
 	token := register(t, h, "cardtester")
 	starter(t, h, token)
 	activity := startAtPoint(t, h, token, "running", 5, 5)
-	if err := server.AddSpawn(Spawn{ID: "card", Lat: 5, Lon: 5, Item: "iron-guard", Capacity: 2, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := server.AddSpawn(Spawn{ID: "card", Lat: 5, Lon: 5, Item: "iron-guard", Capacity: 2, Vetted: true, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	claimed := call(t, h, "POST", "/spawns/card/claim", token, map[string]string{"activity_id": activity})

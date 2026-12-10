@@ -9,12 +9,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.stride.rpg.BuildConfig
@@ -23,6 +25,7 @@ import com.stride.rpg.R
 import com.stride.rpg.data.ActivityStore
 import com.stride.rpg.data.HttpStrideRepository
 import com.stride.rpg.data.SecureTokenStore
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,10 +42,12 @@ class ActivityTrackingService : Service() {
     private lateinit var repository: HttpStrideRepository
     private lateinit var tokenStore: SecureTokenStore
     private lateinit var locationManager: LocationManager
+    private lateinit var motionSignals: MotionSignalCollector
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loopJob: Job? = null
     private var locationListener: LocationListener? = null
     private var activityId: String? = null
+    private var activityMode: String = "walking"
 
     override fun onCreate() {
         super.onCreate()
@@ -50,6 +55,7 @@ class ActivityTrackingService : Service() {
         tokenStore = SecureTokenStore(applicationContext)
         repository = HttpStrideRepository(BuildConfig.API_BASE_URL, tokenStore)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        motionSignals = MotionSignalCollector(getSystemService(Context.SENSOR_SERVICE) as SensorManager)
         createNotificationChannel()
     }
 
@@ -69,6 +75,7 @@ class ActivityTrackingService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        activityMode = current.mode
 
         when (intent?.action) {
             ACTION_PAUSE -> pauseCapture(id)
@@ -87,18 +94,21 @@ class ActivityTrackingService : Service() {
 
     private fun pauseCapture(id: String) {
         stopLocationUpdates()
+        stopMotionSensors()
         store.setStatus(id, "pausing")
         updateNotification("Saving the last points before pausing")
     }
 
     private fun resumeCapture(id: String) {
         stopLocationUpdates()
+        stopMotionSensors()
         store.setStatus(id, "resuming")
         updateNotification("Resuming your trail…")
     }
 
     private fun finishCapture(id: String) {
         stopLocationUpdates()
+        stopMotionSensors()
         store.setStatus(id, "finishing")
         updateNotification("Sending your saved trail points…")
     }
@@ -106,6 +116,7 @@ class ActivityTrackingService : Service() {
     @Suppress("MissingPermission")
     private fun beginLocationUpdates(id: String) {
         if (!hasLocationPermission()) {
+            stopMotionSensors()
             serviceScope.launch(Dispatchers.IO) {
                 store.setError(id, "Location permission was removed. Grant it again to resume this activity.")
                 store.setStatus(id, "pausing")
@@ -113,11 +124,18 @@ class ActivityTrackingService : Service() {
             updateNotification("Location permission needed to continue")
             return
         }
+        startMotionSensors()
         if (locationListener != null) return
         val listener = LocationListener { location ->
+            val telemetry = motionSignals.snapshot(activityMode, location)
             serviceScope.launch(Dispatchers.IO) {
-                runCatching { store.recordLocation(id, location) }
+                runCatching { store.recordLocation(id, location, telemetry) }
                     .onFailure { store.setError(id, "Could not save a location sample. Recording will retry.") }
+                    .onSuccess { recorded ->
+                        if (!recorded && store.pendingLimitReached(id)) {
+                            store.setError(id, "Offline route storage is full. Connect to sync saved points before recording more.")
+                        }
+                    }
             }
         }
         locationListener = listener
@@ -130,6 +148,7 @@ class ActivityTrackingService : Service() {
                     store.setError(id, "Location is turned off. Enable it to record this activity.")
                     store.setStatus(id, "pausing")
                 }
+                stopMotionSensors()
                 locationListener = null
                 return
             }
@@ -141,7 +160,18 @@ class ActivityTrackingService : Service() {
                 store.setStatus(id, "pausing")
             }
             locationListener = null
+            stopMotionSensors()
         }
+    }
+
+    private fun startMotionSensors() {
+        val stepPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        motionSignals.start(allowStepSensor = stepPermission)
+    }
+
+    private fun stopMotionSensors() {
+        if (::motionSignals.isInitialized) motionSignals.stop()
     }
 
     private fun hasLocationPermission(): Boolean =
@@ -156,7 +186,14 @@ class ActivityTrackingService : Service() {
     private suspend fun syncLoop(id: String) {
         var lastAttemptAt = 0L
         while (serviceScope.isActive) {
-            val session = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() } ?: break
+            val session = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() }
+            if (session == null) {
+                stopLocationUpdates()
+                stopMotionSensors()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
             if (session.status == "active" && !hasLocationPermission()) pauseCapture(id)
             else if (session.status == "active" && locationListener == null) beginLocationUpdates(id)
             val pending = withContext(Dispatchers.IO) { runCatching { store.pending(id, MAX_BATCH) }.getOrDefault(emptyList()) }
@@ -167,7 +204,14 @@ class ActivityTrackingService : Service() {
                 uploadBatch(id, pending)
             }
 
-            val afterUpload = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() } ?: break
+            val afterUpload = withContext(Dispatchers.IO) { runCatching { store.get(id) }.getOrNull() }
+            if (afterUpload == null) {
+                stopLocationUpdates()
+                stopMotionSensors()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
             val remaining = withContext(Dispatchers.IO) { runCatching { store.pending(id, 1) }.getOrDefault(emptyList()) }
             if (afterUpload.status == "pausing" && remaining.isEmpty()) transitionPause(id)
             if (afterUpload.status == "resuming") transitionResume(id)
@@ -185,7 +229,7 @@ class ActivityTrackingService : Service() {
     }
 
     private suspend fun transitionPause(id: String) {
-        val token = tokenStore.read() ?: run {
+        val token = tokenForActivity(id) ?: run {
             withContext(Dispatchers.IO) { store.setError(id, "Sign in again to pause and sync this activity.") }
             return
         }
@@ -200,7 +244,7 @@ class ActivityTrackingService : Service() {
     }
 
     private suspend fun transitionResume(id: String) {
-        val token = tokenStore.read() ?: run {
+        val token = tokenForActivity(id) ?: run {
             withContext(Dispatchers.IO) { store.setError(id, "Sign in again to resume and sync this activity.") }
             return
         }
@@ -216,14 +260,14 @@ class ActivityTrackingService : Service() {
     }
 
     private suspend fun uploadBatch(id: String, batch: List<com.stride.rpg.data.ActivitySample>) {
-        val token = tokenStore.read() ?: run {
+        val token = tokenForActivity(id) ?: run {
             withContext(Dispatchers.IO) { store.setError(id, "Sign in again to sync this activity. Saved points will be kept.") }
             return
         }
         try {
             val sync = repository.uploadSamples(token, id, batch)
             withContext(Dispatchers.IO) {
-                store.acknowledge(id, sync.nextSequence, sync.verifiedDistanceM)
+                store.acknowledge(id, sync.nextSequence, sync.verifiedDistanceM, sync.excludedSamples)
                 store.setError(id, null)
             }
             updateNotification("Trail saved · ${sync.verifiedDistanceM} m verified")
@@ -231,7 +275,7 @@ class ActivityTrackingService : Service() {
             if (error is CancellationException) throw error
             // A response can be lost after the server commits a batch. Ask its sequence cursor before retrying.
             try {
-                val serverActivity = repository.activities(token).firstOrNull { it.id == id }
+                val serverActivity = repository.activities(token).items.firstOrNull { it.id == id }
                 if (serverActivity != null && serverActivity.nextSequence > batch.first().sequence) {
                     withContext(Dispatchers.IO) { store.reconcile(id, serverActivity.nextSequence, serverActivity.verifiedDistanceM) }
                 }
@@ -244,7 +288,7 @@ class ActivityTrackingService : Service() {
     }
 
     private suspend fun finishOnServer(id: String) {
-        val token = tokenStore.read() ?: run {
+        val token = tokenForActivity(id) ?: run {
             withContext(Dispatchers.IO) { store.setError(id, "Sign in again to finish syncing this activity.") }
             return
         }
@@ -257,6 +301,22 @@ class ActivityTrackingService : Service() {
             withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Couldn't finish syncing. Will retry.") }
             updateNotification("Waiting for a connection to finish syncing")
         }
+    }
+
+    /**
+     * Prevent a sticky service from syncing one account's local route with a
+     * different account's credential after logout or account switching.
+     */
+    private suspend fun tokenForActivity(id: String): String? {
+        val activity = withContext(Dispatchers.IO) { store.get(id) } ?: return null
+        val token = tokenStore.read() ?: return null
+        val subject = runCatching {
+            val payload = token.split('.').getOrNull(1) ?: return null
+            val decoded = Base64.decode(payload, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            JSONObject(String(decoded, Charsets.UTF_8)).optString("sub").takeIf { it.isNotBlank() }
+        }.getOrNull() ?: return null
+        val activeAccount = withContext(Dispatchers.IO) { store.activeAccountId() }
+        return token.takeIf { subject == activity.ownerUserId && activeAccount == activity.ownerUserId }
     }
 
     private fun notification(message: String): Notification = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -287,6 +347,7 @@ class ActivityTrackingService : Service() {
 
     override fun onDestroy() {
         stopLocationUpdates()
+        stopMotionSensors()
         serviceScope.coroutineContext[Job]?.cancel()
         super.onDestroy()
     }

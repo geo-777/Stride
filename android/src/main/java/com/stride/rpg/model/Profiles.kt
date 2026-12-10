@@ -36,6 +36,25 @@ data class BattleState(
     val snapshots: Map<String, BattleSnapshot> = emptyMap(),
 )
 data class BattleSnapshot(val maxHp: Int, val attack: Int, val defense: Int, val loadout: List<String>)
+data class ActivitySummary(
+    val id: String,
+    val mode: String,
+    val status: String,
+    val verifiedDistanceM: Int,
+    val durationSeconds: Int,
+    val xpAwarded: Int,
+    val startedAt: String,
+    val nextSequence: Int,
+)
+data class ActivityPage(val items: List<ActivitySummary>, val nextCursor: String?)
+data class WeeklyActivityStats(
+    val activities: Int = 0,
+    val verifiedDistanceM: Int = 0,
+    val durationSeconds: Int = 0,
+    val xpAwarded: Int = 0,
+    val byMode: Map<String, Int> = emptyMap(),
+)
+data class BattlePage(val items: List<BattleState>, val nextCursor: String?)
 
 fun itemDisplayName(code: String): String = when (code) {
     "trail-snack" -> "Berry bun"

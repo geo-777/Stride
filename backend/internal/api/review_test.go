@@ -158,10 +158,7 @@ func TestActivityRewardsPersistAcrossServerRestart(t *testing.T) {
 	if listed.Code != http.StatusOK {
 		t.Fatalf("history after restart status = %d", listed.Code)
 	}
-	activities := decode[[]Activity](t, listed)
-	if len(activities) != 1 || activities[0].ID != activity.ID || activities[0].Status != "finished" {
-		t.Fatalf("activity state after restart = %+v", activities)
-	}
+	assertFinishedActivityInPage(t, listed, activity.ID)
 	retry := call(t, secondHandler, http.MethodPost, "/activities/"+activity.ID+"/finish", token, map[string]any{})
 	if retry.Code != http.StatusOK {
 		t.Fatalf("finish retry after restart status = %d: %s", retry.Code, retry.Body.String())
@@ -311,9 +308,19 @@ func TestPostgresHTTPStateSurvivesServerRestart(t *testing.T) {
 	if listed.Code != http.StatusOK {
 		t.Fatalf("activity history after PostgreSQL server restart status = %d", listed.Code)
 	}
-	activities := decode[[]Activity](t, listed)
-	if len(activities) != 1 || activities[0].ID != activity.ID || activities[0].Status != "finished" {
-		t.Fatalf("activity state after PostgreSQL restart = %+v", activities)
+	assertFinishedActivityInPage(t, listed, activity.ID)
+}
+
+func assertFinishedActivityInPage(t *testing.T, rr *httptest.ResponseRecorder, activityID string) {
+	t.Helper()
+	page := decode[map[string]any](t, rr)
+	items, ok := page["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("activity history items = %#v", page["items"])
+	}
+	item, ok := items[0].(map[string]any)
+	if !ok || item["id"] != activityID || item["status"] != "finished" {
+		t.Fatalf("activity state after restart = %#v", items[0])
 	}
 }
 

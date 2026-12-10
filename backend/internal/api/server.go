@@ -34,23 +34,48 @@ type userRecord struct {
 	CombatRating int `json:"combat_rating"`
 }
 type Activity struct {
-	ID                    string    `json:"id"`
-	Mode                  string    `json:"mode"`
-	Status                string    `json:"status"`
-	VerifiedDistanceM     int       `json:"verified_distance_m"`
-	MilestonesAwarded     int       `json:"milestones_awarded"`
-	DurationSeconds       int       `json:"duration_seconds"`
-	XP                    AwardedXP `json:"xp_awarded"`
-	CharacterXPAwarded    int       `json:"character_xp_awarded"`
-	NextSequence          int       `json:"next_sequence"`
-	LastLat               float64   `json:"-"`
-	LastLon               float64   `json:"-"`
-	LastAt                time.Time `json:"-"`
-	LastAccuracyM         float64   `json:"-"`
-	StartedAt             time.Time `json:"-"`
-	PausedAt              time.Time `json:"-"`
+	ID                    string       `json:"id"`
+	Mode                  string       `json:"mode"`
+	Status                string       `json:"status"`
+	VerifiedDistanceM     int          `json:"verified_distance_m"`
+	MilestonesAwarded     int          `json:"milestones_awarded"`
+	DurationSeconds       int          `json:"duration_seconds"`
+	XP                    AwardedXP    `json:"xp_awarded"`
+	CharacterXPAwarded    int          `json:"character_xp_awarded"`
+	NextSequence          int          `json:"next_sequence"`
+	StartedAt             time.Time    `json:"started_at"`
+	FinishedAt            time.Time    `json:"finished_at,omitempty"`
+	RouteTruncated        bool         `json:"route_truncated"`
+	RoutePoints           []RoutePoint `json:"-"`
+	StationarySince       time.Time    `json:"-"`
+	LastLat               float64      `json:"-"`
+	LastLon               float64      `json:"-"`
+	LastAt                time.Time    `json:"-"`
+	LastAccuracyM         float64      `json:"-"`
+	PausedAt              time.Time    `json:"-"`
 	pausedDuration        time.Duration
 	verifiedDistanceExact float64
+}
+
+const (
+	activityRetention         = 90 * 24 * time.Hour
+	maxActivitiesPerUser      = 500
+	maxRoutePointsPerActivity = 20000
+	maxRoutePointsPerUser     = 100000
+)
+
+type RoutePoint struct {
+	Sequence       int       `json:"sequence"`
+	Timestamp      time.Time `json:"timestamp"`
+	Latitude       float64   `json:"latitude"`
+	Longitude      float64   `json:"longitude"`
+	AccuracyM      float64   `json:"accuracy_m"`
+	Motion         string    `json:"motion,omitempty"`
+	SpeedMPS       *float64  `json:"speed_mps,omitempty"`
+	StepsDelta     *int      `json:"steps_delta,omitempty"`
+	AccelRMS       *float64  `json:"accel_rms,omitempty"`
+	GyroRMS        *float64  `json:"gyro_rms,omitempty"`
+	ExcludedReason string    `json:"excluded_reason,omitempty"`
 }
 type AwardedXP int
 type Spawn struct {
@@ -59,6 +84,7 @@ type Spawn struct {
 	Lon               float64         `json:"longitude"`
 	Item              string          `json:"item"`
 	OwnerID           string          `json:"-"`
+	Vetted            bool            `json:"vetted"`
 	MinLevel          int             `json:"min_user_level"`
 	ExpiresAt         time.Time       `json:"expires_at"`
 	RequiredDistanceM int             `json:"required_distance_m"`
@@ -67,10 +93,12 @@ type Spawn struct {
 	ClaimedBy         map[string]bool `json:"-"`
 }
 type itemDefinition struct {
-	Kind    string
-	Card    bool
-	Attack  int
-	Defense int
+	Kind     string
+	Card     bool
+	Attack   int
+	Defense  int
+	Rarity   string
+	MinLevel int
 }
 type CombatSnapshot struct {
 	MaxHP   int      `json:"max_hp"`
@@ -80,6 +108,7 @@ type CombatSnapshot struct {
 }
 type Battle struct {
 	ID           string                    `json:"id"`
+	CreatedAt    time.Time                 `json:"created_at"`
 	PlayerOne    string                    `json:"player_one_id"`
 	PlayerTwo    string                    `json:"player_two_id"`
 	Status       string                    `json:"status"`
@@ -105,6 +134,8 @@ type Server struct {
 	characterXP          map[string]int
 	userXPRemainder      map[string]int
 	characterXPRemainder map[string]int
+	milestoneRewardIndex map[string]int
+	milestoneRotation    []string
 	spawns               map[string]*Spawn
 	configuredSpawns     map[string]Spawn
 	inventory            map[string]map[string]int
@@ -121,10 +152,28 @@ type Server struct {
 }
 
 func NewServer(secret []byte) *Server {
-	s := &Server{secret: append([]byte(nil), secret...), users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, userXPRemainder: map[string]int{}, characterXPRemainder: map[string]int{}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{"trail-snack": {Kind: "food"}, "iron-guard": {Kind: "armour", Card: true, Defense: 8}, "quick-strike": {Kind: "move", Card: true, Attack: 3}}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
+	s := &Server{secret: append([]byte(nil), secret...), users: map[string]*userRecord{}, byName: map[string]string{}, activities: map[string]*Activity{}, activityOwner: map[string]string{}, characters: map[string]string{}, characterXP: map[string]int{}, userXPRemainder: map[string]int{}, characterXPRemainder: map[string]int{}, milestoneRewardIndex: map[string]int{}, milestoneRotation: []string{"trail-snack", "iron-guard", "quick-strike"}, spawns: map[string]*Spawn{}, configuredSpawns: map[string]Spawn{}, inventory: map[string]map[string]int{}, claims: map[string]map[string]bool{}, items: map[string]itemDefinition{"trail-snack": {Kind: "food", Rarity: "common", MinLevel: 0}, "iron-guard": {Kind: "armour", Card: true, Defense: 8, Rarity: "common", MinLevel: 0}, "quick-strike": {Kind: "move", Card: true, Attack: 3, Rarity: "common", MinLevel: 0}}, itemLevels: map[string]map[string]int{}, equipment: map[string]map[string]string{}, moves: map[string]map[int]string{}, battles: map[string]*Battle{}, appliedKeys: map[string]map[string]bool{}, friends: map[string]map[string]bool{}, friendRequests: map[string]map[string]bool{}}
 	return s
 }
 func (s *Server) SetStore(stateStore store.Store) { s.stateStore = stateStore }
+func (s *Server) SetMilestoneRotation(items []string) error {
+	if len(items) == 0 {
+		return fmt.Errorf("milestone reward rotation cannot be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rotation := make([]string, 0, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		def, ok := s.items[item]
+		if !ok || def.MinLevel > 0 {
+			return fmt.Errorf("milestone reward item %q must be configured and level 0", item)
+		}
+		rotation = append(rotation, item)
+	}
+	s.milestoneRotation = rotation
+	return nil
+}
 
 func (s *Server) Handler() http.Handler {
 	r := gin.New()
@@ -148,6 +197,9 @@ func (s *Server) Handler() http.Handler {
 	protected.POST("/activities/:id/samples", s.samples)
 	protected.POST("/activities/:id/finish", s.finishActivity)
 	protected.GET("/activities", s.listActivities)
+	protected.GET("/activities/stats/weekly", s.weeklyStats)
+	protected.GET("/activities/:id/route", s.activityRoute)
+	protected.GET("/users/:id/activities", s.publicActivitySummaries)
 	protected.GET("/users/search", s.searchUsers)
 	protected.POST("/friends/request", s.friendRequest)
 	protected.POST("/friends/:id/accept", s.acceptFriend)
@@ -166,6 +218,7 @@ func (s *Server) Handler() http.Handler {
 	protected.POST("/battles/:id/actions", s.battleAction)
 	protected.POST("/battles/:id/surrender", s.surrenderBattle)
 	protected.GET("/battles/:id", s.getBattle)
+	protected.GET("/battles", s.listBattles)
 	return r
 }
 func (s *Server) Run(addr string) error {
@@ -392,12 +445,13 @@ func (s *Server) startActivity(c *gin.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	user := uid(c)
+	s.pruneActivityHistoryLocked(user, time.Now())
 	if s.characters[user] == "" {
 		writeError(c, 409, "select a starter before tracking activity")
 		return
 	}
 	for activityID, existing := range s.activities {
-		if s.activityOwner[activityID] == user && existing.Status == "active" {
+		if s.activityOwner[activityID] == user && (existing.Status == "active" || existing.Status == "paused") {
 			writeError(c, 409, "finish the active activity before starting another")
 			return
 		}
@@ -449,16 +503,22 @@ func (s *Server) resumeActivity(c *gin.Context) {
 	a.PausedAt = time.Time{}
 	a.Status = "active"
 	a.LastAt = time.Time{}
+	a.StationarySince = time.Time{}
 	c.JSON(200, a)
 }
 func (s *Server) samples(c *gin.Context) {
 	var in struct {
 		Samples []struct {
-			Sequence  int       `json:"sequence"`
-			Timestamp time.Time `json:"timestamp"`
-			Latitude  float64   `json:"latitude"`
-			Longitude float64   `json:"longitude"`
-			AccuracyM float64   `json:"accuracy_m"`
+			Sequence   int       `json:"sequence"`
+			Timestamp  time.Time `json:"timestamp"`
+			Latitude   float64   `json:"latitude"`
+			Longitude  float64   `json:"longitude"`
+			AccuracyM  float64   `json:"accuracy_m"`
+			Motion     string    `json:"motion"`
+			SpeedMPS   *float64  `json:"speed_mps"`
+			StepsDelta *int      `json:"steps_delta"`
+			AccelRMS   *float64  `json:"accel_rms"`
+			GyroRMS    *float64  `json:"gyro_rms"`
 		} `json:"samples"`
 	}
 	if c.ShouldBindJSON(&in) != nil || len(in.Samples) == 0 || len(in.Samples) > 500 {
@@ -474,11 +534,17 @@ func (s *Server) samples(c *gin.Context) {
 	}
 	seq, lat, lon, lastAt, accuracy := a.NextSequence, a.LastLat, a.LastLon, a.LastAt, a.LastAccuracyM
 	distanceExact := a.verifiedDistanceExact
+	routePoints := append([]RoutePoint(nil), a.RoutePoints...)
+	excluded := []gin.H{}
+	now := time.Now()
+	stationarySince := a.StationarySince
 	for _, p := range in.Samples {
-		if p.Sequence != seq || p.Latitude < -90 || p.Latitude > 90 || p.Longitude < -180 || p.Longitude > 180 || p.AccuracyM < 0 || p.AccuracyM > 100 || p.Timestamp.IsZero() || p.Timestamp.Before(a.StartedAt.Add(-5*time.Second)) || p.Timestamp.After(time.Now().Add(5*time.Second)) {
+		if p.Sequence != seq || p.Latitude < -90 || p.Latitude > 90 || p.Longitude < -180 || p.Longitude > 180 || p.AccuracyM < 0 || p.AccuracyM > 100 || p.Timestamp.IsZero() || p.Timestamp.Before(a.StartedAt.Add(-5*time.Second)) || p.Timestamp.After(now.Add(5*time.Second)) || !validMotion(p.Motion) || !validOptionalSignal(p.SpeedMPS, 0, 80) || !validOptionalSignal(p.AccelRMS, 0, 100) || !validOptionalSignal(p.GyroRMS, 0, 100) || (p.StepsDelta != nil && (*p.StepsDelta < 0 || *p.StepsDelta > 200)) {
 			writeError(c, 422, "invalid or out-of-order sample")
 			return
 		}
+		point := RoutePoint{Sequence: p.Sequence, Timestamp: p.Timestamp, Latitude: p.Latitude, Longitude: p.Longitude, AccuracyM: p.AccuracyM, Motion: p.Motion, SpeedMPS: p.SpeedMPS, StepsDelta: p.StepsDelta, AccelRMS: p.AccelRMS, GyroRMS: p.GyroRMS}
+		reason := sampleSignalReason(a.Mode, point)
 		if !lastAt.IsZero() {
 			if !p.Timestamp.After(lastAt) {
 				writeError(c, 422, "sample timestamps must increase")
@@ -486,24 +552,127 @@ func (s *Server) samples(c *gin.Context) {
 			}
 			segment := haversine(lat, lon, p.Latitude, p.Longitude)
 			seconds := p.Timestamp.Sub(lastAt).Seconds()
-			if seconds > 0 && segment/seconds <= 12 && p.AccuracyM <= 50 {
+			gpsSpeed := segment / seconds
+			if reason == "" && len(routePoints) > 0 {
+				reason = sampleSignalReason(a.Mode, routePoints[len(routePoints)-1])
+			}
+			if reason == "" && p.AccuracyM > 50 {
+				reason = "poor_gps_accuracy"
+			}
+			if reason == "" && seconds > 0 && gpsSpeed > 12 {
+				reason = "implausible_gps_speed"
+			}
+			if reason == "" && p.SpeedMPS != nil && seconds > 0 && math.Abs(*p.SpeedMPS-gpsSpeed) > math.Max(5, gpsSpeed*0.5) {
+				reason = "speed_signal_mismatch"
+			}
+			if reason == "" && seconds > 0 && gpsSpeed >= 0 {
 				distanceExact += segment
 			}
+			if seconds >= 1 && gpsSpeed <= 1.5 && p.AccuracyM <= 25 && accuracy <= 25 {
+				if stationarySince.IsZero() {
+					stationarySince = lastAt
+				}
+			} else {
+				stationarySince = time.Time{}
+			}
 		}
+		point.ExcludedReason = reason
+		if reason != "" {
+			excluded = append(excluded, gin.H{"sequence": p.Sequence, "reason": reason})
+		}
+		routePoints = append(routePoints, point)
 		seq++
 		lat, lon, lastAt, accuracy = p.Latitude, p.Longitude, p.Timestamp, p.AccuracyM
 	}
 	threshold := map[string]int{"walking": 300, "running": 500, "cycling": 1500}[a.Mode]
 	newMilestones := int(distanceExact / float64(threshold))
 	earned := newMilestones - a.MilestonesAwarded
+	awardedItems := []string{}
 	if earned > 0 {
-		s.inventory[uid(c)]["trail-snack"] += earned
+		user := uid(c)
+		for range earned {
+			index := s.milestoneRewardIndex[user]
+			item := s.milestoneRotation[index%len(s.milestoneRotation)]
+			if s.users[user].Level < s.items[item].MinLevel {
+				item = "trail-snack"
+			}
+			s.inventory[user][item]++
+			awardedItems = append(awardedItems, item)
+			s.milestoneRewardIndex[user]++
+		}
 		a.MilestonesAwarded = newMilestones
 	}
 	a.NextSequence, a.LastLat, a.LastLon, a.LastAt, a.verifiedDistanceExact = seq, lat, lon, lastAt, distanceExact
 	a.LastAccuracyM = accuracy
+	a.StationarySince = stationarySince
 	a.VerifiedDistanceM = int(distanceExact)
-	c.JSON(200, gin.H{"next_sequence": a.NextSequence, "verified_distance_m": a.VerifiedDistanceM, "milestone_rewards_awarded": earned})
+	s.retainRoutePointsLocked(uid(c), a, routePoints)
+	stationaryReady := !stationarySince.IsZero() && time.Since(stationarySince) >= 3*time.Second && time.Since(lastAt) <= 30*time.Second
+	c.JSON(200, gin.H{"next_sequence": a.NextSequence, "verified_distance_m": a.VerifiedDistanceM, "milestone_rewards_awarded": earned, "items_awarded": awardedItems, "excluded_samples": excluded, "route_truncated": a.RouteTruncated, "stationary_ready": stationaryReady})
+}
+
+func validMotion(motion string) bool {
+	return motion == "" || motion == "walking" || motion == "running" || motion == "cycling" || motion == "vehicle" || motion == "unknown"
+}
+func validOptionalSignal(value *float64, min, max float64) bool {
+	return value == nil || (!math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= min && *value <= max)
+}
+func sampleSignalReason(mode string, p RoutePoint) string {
+	if p.AccuracyM > 50 {
+		return "poor_gps_accuracy"
+	}
+	if p.Motion == "vehicle" {
+		return "vehicle_motion"
+	}
+	if p.Motion != "" && p.Motion != "unknown" && p.Motion != mode {
+		return "motion_mode_mismatch"
+	}
+	if p.SpeedMPS != nil && *p.SpeedMPS > 12 {
+		return "implausible_reported_speed"
+	}
+	if (mode == "walking" || mode == "running") && p.StepsDelta != nil && *p.StepsDelta == 0 {
+		return "no_steps_detected"
+	}
+	return ""
+}
+func (s *Server) retainRoutePointsLocked(user string, a *Activity, points []RoutePoint) {
+	if len(points) > maxRoutePointsPerActivity {
+		points = points[len(points)-maxRoutePointsPerActivity:]
+		a.RouteTruncated = true
+	}
+	a.RoutePoints = points
+	total := 0
+	other := []*Activity{}
+	for id, activity := range s.activities {
+		if s.activityOwner[id] == user {
+			total += len(activity.RoutePoints)
+			if activity.ID != a.ID {
+				other = append(other, activity)
+			}
+		}
+	}
+	if total <= maxRoutePointsPerUser {
+		return
+	}
+	sort.Slice(other, func(i, j int) bool { return other[i].StartedAt.Before(other[j].StartedAt) })
+	for _, activity := range other {
+		excess := total - maxRoutePointsPerUser
+		if excess <= 0 {
+			break
+		}
+		trim := min(excess, len(activity.RoutePoints))
+		if trim > 0 {
+			activity.RoutePoints = append([]RoutePoint(nil), activity.RoutePoints[trim:]...)
+			activity.RouteTruncated = true
+			total -= trim
+		}
+	}
+	if total > maxRoutePointsPerUser {
+		excess := total - maxRoutePointsPerUser
+		trim := min(excess, len(a.RoutePoints))
+		a.RoutePoints = append([]RoutePoint(nil), a.RoutePoints[trim:]...)
+		a.RouteTruncated = true
+	}
 }
 func haversine(lat1, lon1, lat2, lon2 float64) float64 {
 	const r = 6371000
@@ -539,6 +708,7 @@ func (s *Server) finishActivity(c *gin.Context) {
 		a.DurationSeconds = 0
 	}
 	a.Status = "finished"
+	a.FinishedAt = time.Now()
 	rate := map[string]int{"walking": 100, "running": 150, "cycling": 40}[a.Mode]
 	gain := 0
 	gain, s.userXPRemainder[uid(c)] = awardXP(a.VerifiedDistanceM, rate, s.userXPRemainder[uid(c)])
@@ -566,13 +736,198 @@ func awardXP(distanceM, ratePerKM, remainder int) (int, int) {
 func (s *Server) listActivities(c *gin.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	user := uid(c)
+	s.pruneActivityHistoryLocked(user, time.Now())
 	out := []*Activity{}
 	for id, a := range s.activities {
-		if s.activityOwner[id] == uid(c) {
+		if s.activityOwner[id] == user {
 			out = append(out, a)
 		}
 	}
-	c.JSON(200, out)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].StartedAt.After(out[j].StartedAt)
+	})
+	limit, ok := pageLimit(c, 50, 20)
+	if !ok {
+		writeError(c, 400, "limit must be between 1 and 50")
+		return
+	}
+	start, ok := cursorOffset(out, c.Query("cursor"), func(a *Activity) string { return a.ID })
+	if !ok {
+		writeError(c, 404, "activity cursor not found")
+		return
+	}
+	end := min(start+limit, len(out))
+	next := ""
+	if end < len(out) && end > start {
+		next = out[end-1].ID
+	}
+	c.JSON(200, gin.H{"items": out[start:end], "next_cursor": next})
+}
+
+func pageLimit(c *gin.Context, maxLimit, defaultLimit int) (int, bool) {
+	raw := c.Query("limit")
+	if raw == "" {
+		return defaultLimit, true
+	}
+	parsed, err := strconv.Atoi(raw)
+	return parsed, err == nil && parsed >= 1 && parsed <= maxLimit
+}
+func cursorOffset[T any](items []T, cursor string, idFor func(T) string) (int, bool) {
+	if cursor == "" {
+		return 0, true
+	}
+	for i, item := range items {
+		if idFor(item) == cursor {
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
+func (s *Server) pruneActivityHistoryLocked(user string, now time.Time) {
+	activities := []*Activity{}
+	for id, a := range s.activities {
+		if s.activityOwner[id] != user {
+			continue
+		}
+		if a.Status == "finished" && !a.FinishedAt.IsZero() && now.Sub(a.FinishedAt) > activityRetention {
+			delete(s.activities, id)
+			delete(s.activityOwner, id)
+			continue
+		}
+		activities = append(activities, a)
+	}
+	sort.Slice(activities, func(i, j int) bool { return activities[i].StartedAt.After(activities[j].StartedAt) })
+	for index, a := range activities {
+		if index < maxActivitiesPerUser {
+			continue
+		}
+		if a.Status != "finished" {
+			continue
+		}
+		delete(s.activities, a.ID)
+		delete(s.activityOwner, a.ID)
+	}
+}
+
+func (s *Server) activityRoute(c *gin.Context) {
+	limit, ok := pageLimit(c, 1000, 1000)
+	if !ok {
+		writeError(c, 400, "limit must be between 1 and 1000")
+		return
+	}
+	after := 0
+	if raw := c.Query("after_sequence"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < -1 {
+			writeError(c, 400, "after_sequence must be -1 or greater")
+			return
+		}
+		after = parsed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := c.Param("id")
+	user := uid(c)
+	s.pruneActivityHistoryLocked(user, time.Now())
+	activity := s.activities[id]
+	if activity == nil || s.activityOwner[id] != user {
+		writeError(c, 404, "activity not found")
+		return
+	}
+	points := []RoutePoint{}
+	for _, point := range activity.RoutePoints {
+		if point.Sequence > after {
+			points = append(points, point)
+		}
+	}
+	end := min(limit, len(points))
+	page := points[:end]
+	next := after
+	hasMore := len(points) > end
+	if len(page) > 0 {
+		next = page[len(page)-1].Sequence
+	}
+	truncatedBefore := 0
+	if activity.RouteTruncated && len(activity.RoutePoints) > 0 {
+		truncatedBefore = activity.RoutePoints[0].Sequence
+	}
+	c.JSON(200, gin.H{"activity_id": id, "points": page, "next_after_sequence": next, "has_more": hasMore, "truncated_before_sequence": truncatedBefore})
+}
+
+func (s *Server) weeklyStats(c *gin.Context) {
+	user := uid(c)
+	now := time.Now()
+	since := now.Add(-7 * 24 * time.Hour)
+	totals := map[string]int{"walking": 0, "running": 0, "cycling": 0}
+	count, distance, duration, xp := 0, 0, 0, 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, a := range s.activities {
+		if s.activityOwner[id] != user || a.Status != "finished" || a.FinishedAt.Before(since) {
+			continue
+		}
+		count++
+		distance += a.VerifiedDistanceM
+		duration += a.DurationSeconds
+		xp += int(a.XP)
+		totals[a.Mode]++
+	}
+	c.JSON(200, gin.H{"since": since, "until": now, "activities": count, "verified_distance_m": distance, "duration_seconds": duration, "xp_awarded": xp, "by_mode": totals})
+}
+
+func (s *Server) publicActivitySummaries(c *gin.Context) {
+	viewer, target := uid(c), c.Param("id")
+	limit, ok := pageLimit(c, 50, 20)
+	if !ok {
+		writeError(c, 400, "limit must be between 1 and 50")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.users[target] == nil {
+		writeError(c, 404, "user not found")
+		return
+	}
+	if viewer != target && !s.friends[viewer][target] {
+		writeError(c, 403, "activity summaries are available to accepted friends")
+		return
+	}
+	s.pruneActivityHistoryLocked(target, time.Now())
+	type summary struct {
+		ID                    string `json:"id"`
+		Mode                  string `json:"mode"`
+		DistanceApproxM       int    `json:"distance_approx_m"`
+		DurationApproxSeconds int    `json:"duration_approx_seconds"`
+		StartedOn             string `json:"started_on"`
+	}
+	items := []summary{}
+	for id, a := range s.activities {
+		if s.activityOwner[id] != target || a.Status != "finished" {
+			continue
+		}
+		items = append(items, summary{ID: id, Mode: a.Mode, DistanceApproxM: int(math.Round(float64(a.VerifiedDistanceM)/500) * 500), DurationApproxSeconds: int(math.Round(float64(a.DurationSeconds)/300) * 300), StartedOn: a.StartedAt.UTC().Format("2006-01-02")})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].StartedOn == items[j].StartedOn {
+			return items[i].ID > items[j].ID
+		}
+		return items[i].StartedOn > items[j].StartedOn
+	})
+	start, ok := cursorOffset(items, c.Query("cursor"), func(a summary) string { return a.ID })
+	if !ok {
+		writeError(c, 404, "activity cursor not found")
+		return
+	}
+	end := min(start+limit, len(items))
+	next := ""
+	if end < len(items) && end > start {
+		next = items[end-1].ID
+	}
+	c.JSON(200, gin.H{"items": items[start:end], "next_cursor": next})
 }
 
 func (s *Server) searchUsers(c *gin.Context) {
@@ -712,7 +1067,7 @@ func (s *Server) leaderboard(c *gin.Context) {
 
 // AddSpawn inserts a location vetted by an operator. It is intentionally not exposed as a public API.
 func (s *Server) AddSpawn(spawn Spawn) error {
-	if spawn.ID == "" || spawn.Item == "" || spawn.Lat < -90 || spawn.Lat > 90 || spawn.Lon < -180 || spawn.Lon > 180 || spawn.Capacity < 1 || spawn.MinLevel < 0 || spawn.RequiredDistanceM < 0 || !spawn.ExpiresAt.After(time.Now()) {
+	if !spawn.Vetted || spawn.ID == "" || spawn.Item == "" || spawn.Lat < -90 || spawn.Lat > 90 || spawn.Lon < -180 || spawn.Lon > 180 || spawn.Capacity < 1 || spawn.MinLevel < 0 || spawn.RequiredDistanceM < 0 || !spawn.ExpiresAt.After(time.Now()) {
 		return fmt.Errorf("invalid spawn")
 	}
 	s.mu.Lock()
@@ -799,8 +1154,16 @@ func (s *Server) claim(c *gin.Context) {
 		writeError(c, 409, "activity distance or proximity requirement not met")
 		return
 	}
+	if activity.StationarySince.IsZero() || time.Since(activity.StationarySince) < 3*time.Second || time.Since(activity.LastAt) > 30*time.Second {
+		writeError(c, 409, "stationary interaction is required; stop and wait for a fresh GPS fix")
+		return
+	}
 	if s.users[user].Level < spawn.MinLevel {
 		writeError(c, 403, "user level requirement not met")
+		return
+	}
+	if s.users[user].Level < s.items[spawn.Item].MinLevel {
+		writeError(c, 403, "item level requirement not met")
 		return
 	}
 	if _, exists := s.items[spawn.Item]; !exists {
@@ -820,7 +1183,7 @@ func (s *Server) getInventory(c *gin.Context) {
 	user := uid(c)
 	items := map[string]gin.H{}
 	for item, quantity := range s.inventory[user] {
-		items[item] = gin.H{"quantity": quantity, "level": s.itemLevels[user][item], "type": s.items[item].Kind}
+		items[item] = gin.H{"quantity": quantity, "level": s.itemLevels[user][item], "type": s.items[item].Kind, "rarity": s.items[item].Rarity, "min_user_level": s.items[item].MinLevel}
 	}
 	c.JSON(200, gin.H{"items": items})
 }
@@ -871,6 +1234,10 @@ func (s *Server) upgrade(c *gin.Context) {
 	def, ok := s.items[item]
 	if !ok || !def.Card {
 		writeError(c, 404, "upgradeable item not found")
+		return
+	}
+	if s.users[user].Level < def.MinLevel {
+		writeError(c, 403, "item level requirement not met")
 		return
 	}
 	key := c.GetHeader("Idempotency-Key")
@@ -989,7 +1356,7 @@ func (s *Server) createBattle(c *gin.Context) {
 		writeError(c, 409, "both players must select a starter")
 		return
 	}
-	b := &Battle{ID: id("battle"), PlayerOne: user, PlayerTwo: opponent.ID, Status: "pending", HP: map[string]int{}, Energy: map[string]int{}, Snapshots: map[string]CombatSnapshot{}}
+	b := &Battle{ID: id("battle"), CreatedAt: time.Now(), PlayerOne: user, PlayerTwo: opponent.ID, Status: "pending", HP: map[string]int{}, Energy: map[string]int{}, Snapshots: map[string]CombatSnapshot{}}
 	s.battles[b.ID] = b
 	c.JSON(201, b)
 }
@@ -1217,4 +1584,48 @@ func (s *Server) getBattle(c *gin.Context) {
 	}
 	s.resolveBattleTimeout(b)
 	c.JSON(200, b)
+}
+
+func (s *Server) listBattles(c *gin.Context) {
+	status := c.DefaultQuery("status", "all")
+	if status != "all" && status != "pending" && status != "active" && status != "complete" && status != "cancelled" {
+		writeError(c, 400, "invalid battle status")
+		return
+	}
+	limit, ok := pageLimit(c, 50, 20)
+	if !ok {
+		writeError(c, 400, "limit must be between 1 and 50")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := uid(c)
+	items := []*Battle{}
+	for _, battle := range s.battles {
+		if battle.PlayerOne != user && battle.PlayerTwo != user {
+			continue
+		}
+		s.resolveBattleTimeout(battle)
+		if status != "all" && battle.Status != status {
+			continue
+		}
+		items = append(items, battle)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].ID > items[j].ID
+		}
+		return items[i].CreatedAt.After(items[j].CreatedAt)
+	})
+	start, ok := cursorOffset(items, c.Query("cursor"), func(b *Battle) string { return b.ID })
+	if !ok {
+		writeError(c, 404, "battle cursor not found")
+		return
+	}
+	end := min(start+limit, len(items))
+	next := ""
+	if end < len(items) && end > start {
+		next = items[end-1].ID
+	}
+	c.JSON(200, gin.H{"items": items[start:end], "next_cursor": next})
 }

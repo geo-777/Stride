@@ -20,6 +20,18 @@ android {
             .get()
         val escapedApiUrl = configuredApiUrl.replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "API_BASE_URL", "\"$escapedApiUrl\"")
+        val configuredMapStyle = providers.gradleProperty("strideMapStyleUrl")
+            .orElse(providers.environmentVariable("STRIDE_MAP_STYLE_URL"))
+            .orElse("asset://stride_osm_style.json")
+            .get()
+        val escapedMapStyle = configuredMapStyle.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "MAP_STYLE_URL", "\"$escapedMapStyle\"")
+        val configuredMapAttribution = providers.gradleProperty("strideMapAttribution")
+            .orElse(providers.environmentVariable("STRIDE_MAP_ATTRIBUTION"))
+            .orElse("© OpenStreetMap contributors")
+            .get()
+        val escapedMapAttribution = configuredMapAttribution.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "MAP_ATTRIBUTION", "\"$escapedMapAttribution\"")
     }
 
     buildFeatures {
@@ -44,5 +56,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("org.maplibre.gl:android-sdk:13.8.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

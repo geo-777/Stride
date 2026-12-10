@@ -28,6 +28,8 @@ type persistedActivity struct {
 	PausedAt              time.Time     `json:"paused_at"`
 	PausedDuration        time.Duration `json:"paused_duration_ns"`
 	VerifiedDistanceExact float64       `json:"verified_distance_exact"`
+	RoutePoints           []RoutePoint  `json:"route_points"`
+	StationarySince       time.Time     `json:"stationary_since"`
 }
 type persistedSpawn struct {
 	Record    Spawn           `json:"record"`
@@ -46,6 +48,7 @@ type persistedState struct {
 	CharacterXP          map[string]int               `json:"character_xp"`
 	UserXPRemainder      map[string]int               `json:"user_xp_remainder"`
 	CharacterXPRemainder map[string]int               `json:"character_xp_remainder"`
+	MilestoneRewardIndex map[string]int               `json:"milestone_reward_index"`
 	Spawns               map[string]persistedSpawn    `json:"spawns"`
 	Inventory            map[string]map[string]int    `json:"inventory"`
 	Claims               map[string]map[string]bool   `json:"claims"`
@@ -61,12 +64,12 @@ type persistedState struct {
 func (s *Server) snapshot() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := persistedState{Users: map[string]persistedUser{}, ByName: s.byName, Activities: map[string]persistedActivity{}, Characters: s.characters, CharacterXP: s.characterXP, UserXPRemainder: s.userXPRemainder, CharacterXPRemainder: s.characterXPRemainder, Spawns: map[string]persistedSpawn{}, Inventory: s.inventory, Claims: s.claims, ItemLevels: s.itemLevels, Equipment: s.equipment, Moves: s.moves, Battles: map[string]persistedBattle{}, AppliedKeys: s.appliedKeys, Friends: s.friends, FriendRequests: s.friendRequests}
+	state := persistedState{Users: map[string]persistedUser{}, ByName: s.byName, Activities: map[string]persistedActivity{}, Characters: s.characters, CharacterXP: s.characterXP, UserXPRemainder: s.userXPRemainder, CharacterXPRemainder: s.characterXPRemainder, MilestoneRewardIndex: s.milestoneRewardIndex, Spawns: map[string]persistedSpawn{}, Inventory: s.inventory, Claims: s.claims, ItemLevels: s.itemLevels, Equipment: s.equipment, Moves: s.moves, Battles: map[string]persistedBattle{}, AppliedKeys: s.appliedKeys, Friends: s.friends, FriendRequests: s.friendRequests}
 	for id, user := range s.users {
 		state.Users[id] = persistedUser{User: user.User, PasswordHash: user.passwordHash, CombatRating: user.CombatRating}
 	}
 	for id, a := range s.activities {
-		state.Activities[id] = persistedActivity{Record: *a, Owner: s.activityOwner[id], LastLat: a.LastLat, LastLon: a.LastLon, LastAt: a.LastAt, LastAccuracyM: a.LastAccuracyM, StartedAt: a.StartedAt, PausedAt: a.PausedAt, PausedDuration: a.pausedDuration, VerifiedDistanceExact: a.verifiedDistanceExact}
+		state.Activities[id] = persistedActivity{Record: *a, Owner: s.activityOwner[id], LastLat: a.LastLat, LastLon: a.LastLon, LastAt: a.LastAt, LastAccuracyM: a.LastAccuracyM, StartedAt: a.StartedAt, PausedAt: a.PausedAt, PausedDuration: a.pausedDuration, VerifiedDistanceExact: a.verifiedDistanceExact, RoutePoints: a.RoutePoints, StationarySince: a.StationarySince}
 	}
 	for id, spawn := range s.spawns {
 		claimed := map[string]bool{}
@@ -108,6 +111,9 @@ func (s *Server) restore(payload []byte) error {
 	}
 	if state.CharacterXPRemainder == nil {
 		state.CharacterXPRemainder = map[string]int{}
+	}
+	if state.MilestoneRewardIndex == nil {
+		state.MilestoneRewardIndex = map[string]int{}
 	}
 	if state.Spawns == nil {
 		state.Spawns = map[string]persistedSpawn{}
@@ -158,6 +164,8 @@ func (s *Server) restore(payload []byte) error {
 		a.PausedAt = saved.PausedAt
 		a.pausedDuration = saved.PausedDuration
 		a.verifiedDistanceExact = saved.VerifiedDistanceExact
+		a.RoutePoints = saved.RoutePoints
+		a.StationarySince = saved.StationarySince
 		s.activities[id] = &a
 		s.activityOwner[id] = saved.Owner
 	}
@@ -165,6 +173,7 @@ func (s *Server) restore(payload []byte) error {
 	s.characterXP = state.CharacterXP
 	s.userXPRemainder = state.UserXPRemainder
 	s.characterXPRemainder = state.CharacterXPRemainder
+	s.milestoneRewardIndex = state.MilestoneRewardIndex
 	s.spawns = map[string]*Spawn{}
 	for id, saved := range state.Spawns {
 		spawn := saved.Record

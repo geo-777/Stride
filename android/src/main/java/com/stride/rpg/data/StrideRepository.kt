@@ -10,6 +10,10 @@ import com.stride.rpg.model.FriendProfile
 import com.stride.rpg.model.LeaderboardRow
 import com.stride.rpg.model.UserProfile
 import com.stride.rpg.model.StarterType
+import com.stride.rpg.model.ActivityPage
+import com.stride.rpg.model.ActivitySummary
+import com.stride.rpg.model.WeeklyActivityStats
+import com.stride.rpg.model.BattlePage
 import org.json.JSONArray
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,8 +40,19 @@ data class ActivitySample(
     val latitude: Double,
     val longitude: Double,
     val accuracyM: Double,
+    val motion: String? = null,
+    val stepsDelta: Int? = null,
+    val speedMps: Double? = null,
+    val accelRms: Double? = null,
+    val gyroRms: Double? = null,
+    val excludedReason: String? = null,
 )
-data class ActivitySync(val nextSequence: Int, val verifiedDistanceM: Int)
+data class ActivityExclusion(val sequence: Int, val reason: String)
+data class ActivitySync(
+    val nextSequence: Int,
+    val verifiedDistanceM: Int,
+    val excludedSamples: List<ActivityExclusion> = emptyList(),
+)
 data class ActivityFinish(val activity: ActivityRecord, val xpAwarded: Int, val user: UserProfile)
 
 interface StrideRepository {
@@ -51,7 +66,9 @@ interface StrideRepository {
     suspend fun starterTypes(token: String): List<StarterType>
     suspend fun startActivity(token: String, mode: String): ActivityRecord
     suspend fun uploadSamples(token: String, activityId: String, samples: List<ActivitySample>): ActivitySync
-    suspend fun activities(token: String): List<ActivityRecord>
+    suspend fun activities(token: String, limit: Int = 20, cursor: String? = null): ActivityPage
+    suspend fun activityRoute(token: String, activityId: String, afterSequence: Int = -1, limit: Int = 1000): List<ActivitySample>
+    suspend fun weeklyActivityStats(token: String): WeeklyActivityStats
     suspend fun pauseActivity(token: String, activityId: String)
     suspend fun resumeActivity(token: String, activityId: String)
     suspend fun finishActivity(token: String, activityId: String): ActivityFinish
@@ -73,6 +90,7 @@ interface StrideRepository {
     suspend fun battleAction(token: String, battleId: String, action: String, idempotencyKey: String): BattleState
     suspend fun getBattle(token: String, battleId: String): BattleState
     suspend fun surrenderBattle(token: String, battleId: String): BattleState
+    suspend fun battleInbox(token: String, status: String? = null, limit: Int = 20, cursor: String? = null): BattlePage
 }
 
 class HttpStrideRepository(
@@ -230,6 +248,18 @@ class HttpStrideRepository(
     override suspend fun surrenderBattle(token: String, battleId: String): BattleState =
         request("POST", "/battles/$battleId/surrender", JSONObject(), token).toBattle()
 
+    override suspend fun battleInbox(token: String, status: String?, limit: Int, cursor: String?): BattlePage {
+        val query = buildList {
+            status?.let { add("status=${java.net.URLEncoder.encode(it, StandardCharsets.UTF_8.name())}") }
+            add("limit=${limit.coerceIn(1, 100)}")
+            cursor?.let { add("cursor=${java.net.URLEncoder.encode(it, StandardCharsets.UTF_8.name())}") }
+        }.joinToString("&")
+        val json = request("GET", "/battles?$query", token = token)
+        val rows = json.optJSONArray("items") ?: JSONArray()
+        val items = buildList { for (index in 0 until rows.length()) add(rows.getJSONObject(index).toBattle()) }
+        return BattlePage(items, json.optString("next_cursor").takeUnless { it.isBlank() || it == "null" })
+    }
+
     override suspend fun startActivity(token: String, mode: String): ActivityRecord {
         val json = request("POST", "/activities/start", JSONObject().put("mode", mode), token)
         return json.toActivityRecord()
@@ -243,15 +273,75 @@ class HttpStrideRepository(
                     .put("timestamp", sample.timestamp)
                     .put("latitude", sample.latitude)
                     .put("longitude", sample.longitude)
-                    .put("accuracy_m", sample.accuracyM))
+                    .put("accuracy_m", sample.accuracyM)
+                    .putNullable("motion", sample.motion)
+                    .putNullable("steps_delta", sample.stepsDelta)
+                    .putNullable("speed_mps", sample.speedMps)
+                    .putNullable("accel_rms", sample.accelRms)
+                    .putNullable("gyro_rms", sample.gyroRms))
             }
         })
         val json = request("POST", "/activities/$activityId/samples", payload, token)
-        return ActivitySync(json.getInt("next_sequence"), json.getInt("verified_distance_m"))
+        val exclusions = json.optJSONArray("excluded_samples") ?: JSONArray()
+        val excluded = buildList {
+            for (index in 0 until exclusions.length()) {
+                val row = exclusions.getJSONObject(index)
+                add(ActivityExclusion(row.optInt("sequence"), row.optString("reason", "excluded")))
+            }
+        }
+        return ActivitySync(json.getInt("next_sequence"), json.getInt("verified_distance_m"), excluded)
     }
 
-    override suspend fun activities(token: String): List<ActivityRecord> = requestArray("GET", "/activities", token = token).let { rows ->
-        buildList { for (index in 0 until rows.length()) add(rows.getJSONObject(index).toActivityRecord()) }
+    override suspend fun activities(token: String, limit: Int, cursor: String?): ActivityPage {
+        val query = buildList {
+            add("limit=${limit.coerceIn(1, 100)}")
+            cursor?.let { add("cursor=${java.net.URLEncoder.encode(it, StandardCharsets.UTF_8.name())}") }
+        }.joinToString("&")
+        val json = request("GET", "/activities?$query", token = token)
+        val rows = json.optJSONArray("items") ?: JSONArray()
+        val items = buildList { for (index in 0 until rows.length()) add(rows.getJSONObject(index).toActivitySummary()) }
+        return ActivityPage(items, json.optString("next_cursor").takeUnless { it.isBlank() || it == "null" })
+    }
+
+    override suspend fun activityRoute(token: String, activityId: String, afterSequence: Int, limit: Int): List<ActivitySample> {
+        val pageSize = limit.coerceIn(1, 1000)
+        var cursor = afterSequence
+        val allPoints = mutableListOf<ActivitySample>()
+        while (allPoints.size < MAX_ACTIVITY_ROUTE_POINTS) {
+            val json = request("GET", "/activities/$activityId/route?after_sequence=$cursor&limit=$pageSize", token = token)
+            val rows = json.optJSONArray("points") ?: JSONArray()
+            val page = buildList {
+                for (index in 0 until rows.length()) {
+                    val row = rows.getJSONObject(index)
+                    add(ActivitySample(
+                        sequence = row.optInt("sequence"), timestamp = row.optString("timestamp"),
+                        latitude = row.optDouble("latitude"), longitude = row.optDouble("longitude"), accuracyM = row.optDouble("accuracy_m"),
+                        motion = row.optString("motion").takeUnless { it.isBlank() || it == "null" },
+                        stepsDelta = row.takeIf { it.has("steps_delta") && !it.isNull("steps_delta") }?.optInt("steps_delta"),
+                        speedMps = row.takeIf { it.has("speed_mps") && !it.isNull("speed_mps") }?.optDouble("speed_mps"),
+                        accelRms = row.takeIf { it.has("accel_rms") && !it.isNull("accel_rms") }?.optDouble("accel_rms"),
+                        gyroRms = row.takeIf { it.has("gyro_rms") && !it.isNull("gyro_rms") }?.optDouble("gyro_rms"),
+                        excludedReason = row.optString("excluded_reason").takeUnless { it.isBlank() || it == "null" },
+                    ))
+                }
+            }
+            if (page.isEmpty()) break
+            allPoints += page
+            val nextCursor = json.optInt("next_after_sequence", page.last().sequence)
+            if (nextCursor <= cursor || page.size < pageSize) break
+            cursor = nextCursor
+        }
+        return allPoints
+    }
+
+    override suspend fun weeklyActivityStats(token: String): WeeklyActivityStats {
+        val json = request("GET", "/activities/stats/weekly", token = token)
+        val byModeJson = json.optJSONObject("by_mode") ?: JSONObject()
+        val byMode = buildMap { val keys = byModeJson.keys(); while (keys.hasNext()) { val key = keys.next(); put(key, byModeJson.optInt(key)) } }
+        return WeeklyActivityStats(
+            activities = json.optInt("activities"), verifiedDistanceM = json.optInt("verified_distance_m"),
+            durationSeconds = json.optInt("duration_seconds"), xpAwarded = json.optInt("xp_awarded"), byMode = byMode,
+        )
     }
 
     override suspend fun pauseActivity(token: String, activityId: String) {
@@ -336,6 +426,16 @@ class HttpStrideRepository(
         nextSequence = optInt("next_sequence", 0),
     )
 
+    private fun JSONObject.toActivitySummary() = ActivitySummary(
+        id = getString("id"), mode = optString("mode"), status = optString("status"),
+        verifiedDistanceM = optInt("verified_distance_m"), durationSeconds = optInt("duration_seconds"),
+        xpAwarded = optInt("xp_awarded"), startedAt = optString("started_at"), nextSequence = optInt("next_sequence"),
+    )
+
+    private fun JSONObject.putNullable(key: String, value: Any?): JSONObject = apply {
+        if (value != null) put(key, value)
+    }
+
     private fun JSONObject?.toStringMap(): Map<String, String> = this?.let { value ->
         buildMap { val keys = value.keys(); while (keys.hasNext()) { val key = keys.next(); put(key, value.optString(key)) } }
     }.orEmpty()
@@ -374,3 +474,5 @@ class HttpStrideRepository(
 }
 
 class ApiException(message: String, val statusCode: Int) : Exception(message)
+
+private const val MAX_ACTIVITY_ROUTE_POINTS = 20_000
