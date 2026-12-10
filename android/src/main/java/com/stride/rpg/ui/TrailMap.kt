@@ -4,16 +4,21 @@ import android.content.Context
 import java.io.File
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.doOnLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -23,6 +28,8 @@ import org.maplibre.android.MapLibre
 import org.maplibre.android.annotations.MarkerOptions
 import org.maplibre.android.annotations.PolylineOptions
 import org.maplibre.android.camera.CameraPosition
+import org.maplibre.android.camera.CameraUpdateFactory
+import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
@@ -40,20 +47,30 @@ internal fun TrailMap(
     currentLatitude: Double?,
     currentLongitude: Double?,
     styleUrl: String,
+    routeKey: String,
+    live: Boolean,
     onSpawnSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val controller = remember { TrailMapController(context, lifecycle, styleUrl, onSpawnSelected) }
-    controller.update(route, spawns, currentLatitude, currentLongitude, onSpawnSelected)
+    val controller = remember(context, lifecycle, styleUrl) { TrailMapController(context, lifecycle, styleUrl, onSpawnSelected) }
+    SideEffect {
+        controller.update(route, spawns, currentLatitude, currentLongitude, routeKey, live, onSpawnSelected)
+        controller.render()
+    }
 
-    Box(modifier.clip(RoundedCornerShape(22.dp)).height(230.dp)) {
+    Box(modifier.clip(RoundedCornerShape(22.dp))) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { controller.createView() },
             update = { controller.render() },
         )
+        Button(
+            onClick = controller::recenter,
+            modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
+            enabled = route.isNotEmpty() || (currentLatitude != null && currentLongitude != null),
+        ) { Text(if (live) "Follow location" else "Fit route") }
     }
 
     DisposableEffect(lifecycle, controller) {
@@ -86,12 +103,18 @@ private class TrailMapController(
     private val destroyed = AtomicBoolean(false)
     private var mapView: MapView? = null
     private var map: MapLibreMap? = null
+    private var started = false
+    private var resumed = false
     private var route: List<ActivitySample> = emptyList()
     private var spawns: List<NearbySpawn> = emptyList()
     private var latitude: Double? = null
     private var longitude: Double? = null
     private var onSpawnSelected: (String) -> Unit = onSpawnSelected
-    private var hasCentered = false
+    private val camera = MapCameraPolicy()
+    private var live = true
+    private var renderedRoute: List<ActivitySample>? = null
+    private var renderedSpawns: List<NearbySpawn>? = null
+    private var renderedPoint: MapPoint? = null
 
     fun createView(): MapView {
         StrideMapNetwork.configure(appContext)
@@ -99,14 +122,24 @@ private class TrailMapController(
         return MapView(appContext, options).also { view ->
             destroyed.set(false)
             mapView = view
+            camera.recenter()
+            renderedRoute = null
+            renderedSpawns = null
+            renderedPoint = null
+            view.doOnLayout { render() }
             view.onCreate(null)
             // MapLibre only renders between onStart and onStop. Navigating to the
             // Trail happens after ON_RESUME, so replay the current state here.
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) view.onStart()
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.onResume()
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onStart()
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) onResume()
             view.getMapAsync { readyMap ->
+                if (destroyed.get()) return@getMapAsync
                 map = readyMap
+                readyMap.addOnCameraMoveStartedListener { reason ->
+                    if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) camera.gesture()
+                }
                 readyMap.setStyle(styleUrl) {
+                    if (destroyed.get()) return@setStyle
                     styleLoaded.set(true)
                     readyMap.uiSettings.isAttributionEnabled = true
                     readyMap.uiSettings.isLogoEnabled = true
@@ -124,7 +157,9 @@ private class TrailMapController(
         }
     }
 
-    fun update(route: List<ActivitySample>, spawns: List<NearbySpawn>, latitude: Double?, longitude: Double?, onSpawnSelected: (String) -> Unit) {
+    fun update(route: List<ActivitySample>, spawns: List<NearbySpawn>, latitude: Double?, longitude: Double?, routeKey: String, live: Boolean, onSpawnSelected: (String) -> Unit) {
+        camera.select(routeKey)
+        this.live = live
         this.route = route
         this.spawns = spawns
         this.latitude = latitude
@@ -132,46 +167,79 @@ private class TrailMapController(
         this.onSpawnSelected = onSpawnSelected
     }
 
+    fun recenter() {
+        camera.recenter()
+        render()
+    }
+
     fun render() {
         val currentMap = map ?: return
-        if (!styleLoaded.get()) return
-        currentMap.removeAnnotations()
+        if (!styleLoaded.get() || destroyed.get()) return
         val routeCoordinates = route
-            .filter { it.latitude.isFinite() && it.longitude.isFinite() }
+            .filter { MapPoint(it.latitude, it.longitude).isValid }
             .sortedBy { it.sequence }
             .map { LatLng(it.latitude, it.longitude) }
-        if (routeCoordinates.size >= 2) {
-            currentMap.addPolyline(
-                PolylineOptions().addAll(routeCoordinates).color(0xFF3B8F08.toInt()).width(5f),
-            )
-        }
-        if (latitude != null && longitude != null && latitude!!.isFinite() && longitude!!.isFinite()) {
-            val point = LatLng(latitude!!, longitude!!)
-            currentMap.addMarker(MarkerOptions().position(point).title("Your last GPS fix"))
-            if (!hasCentered) {
-                currentMap.cameraPosition = CameraPosition.Builder().target(point).zoom(15.0).build()
-                hasCentered = true
+        val point = latitude?.let { lat -> longitude?.let { MapPoint(lat, it) } }?.takeIf { it.isValid }
+        // Compose may recompose every second for timers. Avoid rebuilding all annotations
+        // unless their data changes, and never move the camera for an unchanged fix.
+        if (renderedRoute != route || renderedSpawns != spawns || renderedPoint != point) {
+            currentMap.removeAnnotations()
+            if (routeCoordinates.size >= 2) {
+                currentMap.addPolyline(PolylineOptions().addAll(routeCoordinates).color(0xFF3B8F08.toInt()).width(5f))
             }
-        } else if (routeCoordinates.isNotEmpty() && !hasCentered) {
-            currentMap.cameraPosition = CameraPosition.Builder().target(routeCoordinates.last()).zoom(15.0).build()
-            hasCentered = true
+            if (point != null) {
+                currentMap.addMarker(MarkerOptions().position(LatLng(point.latitude, point.longitude)).title("Latest recorded GPS fix"))
+            }
+            spawns.filter { MapPoint(it.latitude, it.longitude).isValid }.forEach { spawn ->
+                currentMap.addMarker(
+                    MarkerOptions().position(LatLng(spawn.latitude, spawn.longitude))
+                        .title(spawn.item.replace('-', ' ')).snippet(spawn.id),
+                )
+            }
+            renderedRoute = route
+            renderedSpawns = spawns
+            renderedPoint = point
         }
-        spawns.filter { it.latitude.isFinite() && it.longitude.isFinite() }.forEach { spawn ->
-            currentMap.addMarker(
-                MarkerOptions()
-                    .position(LatLng(spawn.latitude, spawn.longitude))
-                    .title(spawn.item.replace('-', ' '))
-                    .snippet(spawn.id),
-            )
+        val target = if (live) point else routeCoordinates.lastOrNull()?.let { MapPoint(it.latitude, it.longitude) }
+        val view = mapView ?: return
+        if (view.width > 0 && view.height > 0 && target != null && camera.shouldCenter(target, live)) {
+            if (!live && routeCoordinates.distinct().size >= 2) {
+                val padding = (32 * appContext.resources.displayMetrics.density).toInt()
+                currentMap.moveCamera(CameraUpdateFactory.newLatLngBounds(LatLngBounds.Builder().includes(routeCoordinates).build(), padding))
+            } else {
+                currentMap.cameraPosition = CameraPosition.Builder()
+                    .target(LatLng(target.latitude, target.longitude)).zoom(17.0).build()
+            }
         }
     }
 
-    fun onStart() { mapView?.onStart() }
-    fun onResume() { mapView?.onResume() }
-    fun onPause() { mapView?.onPause() }
-    fun onStop() { mapView?.onStop() }
+    fun onStart() {
+        val view = mapView ?: return
+        if (started) return
+        view.onStart()
+        started = true
+    }
+    fun onResume() {
+        val view = mapView ?: return
+        if (resumed) return
+        onStart()
+        view.onResume()
+        resumed = true
+    }
+    fun onPause() {
+        if (!resumed) return
+        mapView?.onPause()
+        resumed = false
+    }
+    fun onStop() {
+        onPause()
+        if (!started) return
+        mapView?.onStop()
+        started = false
+    }
     fun onDestroy() {
         if (!destroyed.compareAndSet(false, true)) return
+        onStop()
         mapView?.onDestroy()
         mapView = null
         map = null

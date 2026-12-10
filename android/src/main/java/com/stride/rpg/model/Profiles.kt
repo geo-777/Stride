@@ -20,6 +20,7 @@ data class NearbySpawn(
     val requiredDistanceM: Int,
     val remaining: Int,
     val locked: Boolean,
+    val claimRadiusM: Int = 200,
 )
 data class FriendProfile(val id: String, val username: String, val level: Int)
 data class FriendDirectory(val friends: List<FriendProfile>, val pendingReceived: List<FriendProfile>, val pendingSent: List<FriendProfile> = emptyList())
@@ -76,3 +77,5 @@ fun CharacterProfile.xpProgress(): Float {
     val nextFloor = 100 * (level + 1) * (level + 2)
     return ((xp - currentFloor).toFloat() / (nextFloor - currentFloor).coerceAtLeast(1)).coerceIn(0f, 1f)
 }
+
+data class PublicProfile(val id: String, val username: String, val level: Int, val xp: Int, val characterType: String, val characterLevel: Int)

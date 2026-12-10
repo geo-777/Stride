@@ -4,6 +4,24 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Emit ASCII Java source so BuildConfig preserves international attribution.
+fun buildConfigString(value: String): String = buildString {
+    append('"')
+    for (character in value) {
+        when (character) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            else -> if (character in ' '..'~') append(character) else {
+                append("\\u")
+                append(character.code.toString(16).padStart(4, '0'))
+            }
+        }
+    }
+    append('"')
+}
+
 android {
     namespace = "com.stride.rpg"
     compileSdk = 35
@@ -14,24 +32,22 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val configuredApiUrl = providers.gradleProperty("strideApiBaseUrl")
             .orElse(providers.environmentVariable("STRIDE_API_BASE_URL"))
             .orElse("https://api.stride.example")
             .get()
-        val escapedApiUrl = configuredApiUrl.replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "API_BASE_URL", "\"$escapedApiUrl\"")
+        buildConfigField("String", "API_BASE_URL", buildConfigString(configuredApiUrl))
         val configuredMapStyle = providers.gradleProperty("strideMapStyleUrl")
             .orElse(providers.environmentVariable("STRIDE_MAP_STYLE_URL"))
             .orElse("asset://stride_osm_style.json")
             .get()
-        val escapedMapStyle = configuredMapStyle.replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "MAP_STYLE_URL", "\"$escapedMapStyle\"")
+        buildConfigField("String", "MAP_STYLE_URL", buildConfigString(configuredMapStyle))
         val configuredMapAttribution = providers.gradleProperty("strideMapAttribution")
             .orElse(providers.environmentVariable("STRIDE_MAP_ATTRIBUTION"))
-            .orElse("© OpenStreetMap contributors")
+            .orElse("\u00a9 OpenStreetMap contributors")
             .get()
-        val escapedMapAttribution = configuredMapAttribution.replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "MAP_ATTRIBUTION", "\"$escapedMapAttribution\"")
+        buildConfigField("String", "MAP_ATTRIBUTION", buildConfigString(configuredMapAttribution))
     }
 
     compileOptions {
@@ -64,5 +80,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.maplibre.gl:android-sdk:13.8.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.android.gms:play-services-location:21.3.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

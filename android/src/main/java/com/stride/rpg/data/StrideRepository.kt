@@ -1,5 +1,7 @@
 package com.stride.rpg.data
 
+import com.stride.rpg.BuildConfig
+import com.stride.rpg.model.PublicProfile
 import com.stride.rpg.model.CharacterProfile
 import com.stride.rpg.model.InventoryEntry
 import com.stride.rpg.model.NearbySpawn
@@ -56,6 +58,7 @@ data class ActivitySync(
 data class ActivityFinish(val activity: ActivityRecord, val xpAwarded: Int, val user: UserProfile)
 
 interface StrideRepository {
+    suspend fun publicProfile(token: String, userId: String): PublicProfile
     suspend fun restoreToken(): String?
     suspend fun saveToken(token: String)
     suspend fun clearToken()
@@ -98,6 +101,11 @@ class HttpStrideRepository(
     private val tokenStore: SecureTokenStore,
 ) : StrideRepository {
     private val baseUrl = baseUrl.trim().trimEnd('/')
+
+    override suspend fun publicProfile(token: String, userId: String): PublicProfile {
+        val json = request("GET", "/users/$userId", token = token)
+        return PublicProfile(json.getString("id"), json.getString("username"), json.getInt("level"), json.getInt("xp"), json.getString("character_type"), json.getInt("character_level"))
+    }
 
     override suspend fun restoreToken(): String? = tokenStore.read()
     override suspend fun saveToken(token: String) = tokenStore.write(token)
@@ -162,8 +170,9 @@ class HttpStrideRepository(
     }
 
     override suspend fun nearbySpawns(token: String, latitude: Double, longitude: Double): List<NearbySpawn> {
-        val rows = request("GET", "/spawns/nearby?latitude=$latitude&longitude=$longitude", token = token)
-            .optJSONArray("items") ?: JSONArray()
+        val response = request("GET", "/spawns/nearby?latitude=$latitude&longitude=$longitude", token = token)
+        val rows = response.optJSONArray("items") ?: JSONArray()
+        val claimRadiusM = response.optInt("claim_radius_m", 200)
         return buildList {
             for (index in 0 until rows.length()) {
                 val row = rows.getJSONObject(index)
@@ -172,6 +181,7 @@ class HttpStrideRepository(
                     latitude = row.optDouble("latitude"), longitude = row.optDouble("longitude"),
                     minUserLevel = row.optInt("min_user_level"), requiredDistanceM = row.optInt("required_distance_m"),
                     remaining = row.optInt("remaining"), locked = row.optBoolean("locked"),
+                    claimRadiusM = claimRadiusM,
                 ))
             }
         }
@@ -385,7 +395,7 @@ class HttpStrideRepository(
         token: String? = null,
         headers: Map<String, String> = emptyMap(),
     ): String = withContext(Dispatchers.IO) {
-        if (!baseUrl.startsWith("https://", ignoreCase = true)) {
+        if (!allowedApiEndpoint(baseUrl, BuildConfig.DEBUG)) {
             throw ApiException("Configure the Stride API base URL with HTTPS before signing in.", 0)
         }
         val connection = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {

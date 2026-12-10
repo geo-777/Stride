@@ -34,7 +34,7 @@ A native Android, location-based multiplayer fitness RPG that combines Strava-st
 - Collectible types: food, armour cards and combat move cards.
 - Rare/legendary items require minimum user levels; locked items may remain visible with requirements.
 - Claim requires eligible activity, distance credit, proximity, sufficient level, unexpired spawn and available capacity.
-- Use pedestrian-accessible spawn points, never blind random coordinates. Provide audio/haptic notifications and require interaction only when stationary; common items may be auto-claimed with consent.
+- Treat markers as areas for discovery. Players can claim while stopped on a safe public footpath anywhere within the collection radius. Provide discovery haptics or audio.
 
 ### Inventory and character
 - Food grants character XP when consumed.
@@ -60,7 +60,7 @@ All values are configurable, subject to playtesting, and not equivalent physiolo
 | Personal spawn milestone | 300 m | 500 m | 1,500 m |
 
 - XP required to advance from level L to L+1: `200 * (L + 1)`; cumulative XP to level L: `100 * L * (L + 1)`. Character curve may be tuned separately.
-- Collection radius: 50 m initially, with bounded GPS-accuracy handling.
+- Collection radius: 200 m by default, configurable on the server.
 - Starter characters: 3 (e.g., wolf/assassin, bear/guardian, fox/mage); balance base stats.
 - Equipment slots: 3; equipped moves: 4; base HP: 100; max energy: 5; energy gain: 1/turn; turn timeout: 20 seconds.
 - Item upgrade from level L to L+1: `5 * L` duplicate cards, starting at item level 1. First card unlocks the item.
@@ -106,7 +106,7 @@ Modules: auth/users, activity validation, progression, spawn engine, inventory/e
 1. Start activity on server and obtain session ID.
 2. Collect timestamped location and motion samples; filter poor accuracy and impossible jumps; buffer during temporary disconnection.
 3. Upload ordered sample batches with unique sequence numbers; validate mode consistency and plausible distance server-side.
-4. Accumulate eligible distance and create personal spawn entitlement once per threshold. Place item on a safe nearby point or fall back to an activity reward when no safe point exists.
+4. Accumulate eligible distance and create personal spawn entitlement once per threshold. Place the marker close enough to the qualifying fix that it can be claimed without approaching its exact coordinates. Settle unclaimed milestone items at finish.
 5. Validate collection against current activity, proximity, level and spawn rules; atomically update claims and inventory.
 6. Finish activity idempotently and commit any remaining XP; return activity summary. Do not award the same distance twice.
 
@@ -184,7 +184,7 @@ Finalize request/response schemas, auth, pagination, error codes, units and idem
 
 ## Privacy, safety and reliability
 - Request permissions in context; explain why location and activity recognition are required. Do not expose live locations to friends or strangers.
-- Restrict spawn points to verified accessible public locations, exclude roads/private property/hazards, and avoid speed-based races to collectibles.
+- Choose public areas for shared spawns. Markers do not require an exact visit, so players can stop and claim from a footpath. Avoid speed-based races to collectibles.
 - Store only necessary telemetry; protect access, define retention/deletion and hide sensitive route endpoints from shared activities.
 - Avoid unlimited competitive rewards, punitive streak loss or character deterioration on rest days. Offer personalized goals and alternative activity modes.
 - No claim that anti-cheat is foolproof or fitness benefits are clinically proven.

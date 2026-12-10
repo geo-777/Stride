@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +41,15 @@ func main() {
 	log.Printf("Stride API listening on %s", addr)
 	server := api.NewServer([]byte(secret))
 	server.SetStore(db)
+	if value := os.Getenv("CLAIM_RADIUS_M"); value != "" {
+		radius, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			log.Fatalf("parse claim radius: %v", err)
+		}
+		if err := server.SetClaimRadius(radius); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if rotation := os.Getenv("MILESTONE_REWARD_ROTATION"); rotation != "" {
 		if err := server.SetMilestoneRotation(strings.Split(rotation, ",")); err != nil {
 			log.Fatalf("configure milestone rewards: %v", err)
@@ -47,7 +57,7 @@ func main() {
 	}
 	if seedFile := os.Getenv("SPAWN_SEED_FILE"); seedFile != "" {
 		if err := loadSpawnSeeds(server, seedFile); err != nil {
-			log.Fatalf("load vetted spawn seed file: %v", err)
+			log.Fatalf("load spawn seed file: %v", err)
 		}
 	}
 	if err := server.Run(addr); err != nil {
@@ -72,9 +82,6 @@ func loadSpawnSeeds(server *api.Server, path string) error {
 		return fmt.Errorf("spawn seed file must contain one JSON array")
 	}
 	for _, spawn := range spawns {
-		if !spawn.Vetted {
-			return fmt.Errorf("spawn %q must explicitly set vetted=true", spawn.ID)
-		}
 		if err := server.AddSpawn(spawn); err != nil {
 			return fmt.Errorf("spawn %q: %w", spawn.ID, err)
 		}

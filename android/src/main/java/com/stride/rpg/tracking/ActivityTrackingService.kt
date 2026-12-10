@@ -16,7 +16,15 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.Priority
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.stride.rpg.BuildConfig
@@ -36,6 +44,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Foreground GPS recorder. Samples are stored before upload and retained until the API acknowledges them. */
 class ActivityTrackingService : Service() {
@@ -49,6 +59,9 @@ class ActivityTrackingService : Service() {
     private var locationListener: LocationListener? = null
     private var activityId: String? = null
     private var activityMode: String = "walking"
+    private val recordingMutex = Mutex()
+    private var fusedCallback: LocationCallback? = null
+    private var playRecognition: PlayActivityRecognition? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -84,6 +97,11 @@ class ActivityTrackingService : Service() {
         }
         val current = store.get(id)
         if (current == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (current.status == "finished") {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return START_NOT_STICKY
@@ -140,15 +158,30 @@ class ActivityTrackingService : Service() {
         startMotionSensors()
         if (locationListener != null) return
         val listener = LocationListener { location ->
-            val telemetry = motionSignals.snapshot(activityMode, location)
-            serviceScope.launch(Dispatchers.IO) {
-                runCatching { store.recordLocation(id, location, telemetry) }
-                    .onFailure { store.setError(id, "Could not save a location sample. Recording will retry.") }
-                    .onSuccess { recorded ->
-                        if (!recorded && store.pendingLimitReached(id)) {
-                            store.setError(id, "Offline route storage is full. Connect to sync saved points before recording more.")
-                        }
+            val ageMs = if (location.elapsedRealtimeNanos > 0) {
+                (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
+            } else System.currentTimeMillis() - location.time
+            if (!location.hasAccuracy() || !GpsQuality.usableFix(location.latitude, location.longitude, location.accuracy.toDouble(), ageMs)) {
+                return@LocationListener
+            }
+            val telemetry = motionSignals.snapshot(activityMode, location).let { sensor ->
+                val recognized = ActivityTransitionReceiver.motion()
+                if (recognized != null && sensor.motion == "unknown") sensor.copy(motion = recognized) else sensor
+            }
+            // Enter the mutex on the main dispatcher in callback order. Otherwise
+            // concurrent IO jobs can save a newer fix first and discard earlier points.
+            serviceScope.launch {
+                recordingMutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        runCatching { store.recordLocation(id, location, telemetry) }
+                            .onFailure { store.setError(id, "Could not save a location sample. Recording will retry.") }
+                            .onSuccess { recorded ->
+                                if (!recorded && store.pendingLimitReached(id)) {
+                                    store.setError(id, "Offline route storage is full. Connect to sync saved points before recording more.")
+                                }
+                            }
                     }
+                }
             }
         }
         locationListener = listener
@@ -165,7 +198,30 @@ class ActivityTrackingService : Service() {
                 locationListener = null
                 return
             }
-            locationManager.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, 0f, listener, Looper.getMainLooper())
+            if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) == ConnectionResult.SUCCESS) {
+                val callback = object : LocationCallback() {
+                    override fun onLocationResult(result: LocationResult) {
+                        if (locationListener !== listener) return
+                        result.locations.sortedBy { it.elapsedRealtimeNanos }.forEach(listener::onLocationChanged)
+                    }
+                }
+                fusedCallback = callback
+                val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
+                    .setMinUpdateIntervalMillis(1_000L)
+                    .setMaxUpdateAgeMillis(0L)
+                    .setWaitForAccurateLocation(true)
+                    .build()
+                LocationServices.getFusedLocationProviderClient(this)
+                    .requestLocationUpdates(request, callback, Looper.getMainLooper())
+                    .addOnFailureListener {
+                        if (locationListener === listener) {
+                            runCatching { locationManager.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, 0f, listener, Looper.getMainLooper()) }
+                                .onFailure { store.setError(id, "Location unavailable. Check permission and location settings.") }
+                        }
+                    }
+            } else {
+                locationManager.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, 0f, listener, Looper.getMainLooper())
+            }
             serviceScope.launch(Dispatchers.IO) { store.setError(id, null) }
         } catch (_: SecurityException) {
             serviceScope.launch(Dispatchers.IO) {
@@ -181,10 +237,15 @@ class ActivityTrackingService : Service() {
         val stepPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
         motionSignals.start(allowStepSensor = stepPermission)
+        if (stepPermission && GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) == ConnectionResult.SUCCESS) {
+            if (playRecognition == null) playRecognition = PlayActivityRecognition(this)
+            playRecognition?.start()
+        }
     }
 
     private fun stopMotionSensors() {
         if (::motionSignals.isInitialized) motionSignals.stop()
+        playRecognition?.stop()
     }
 
     private fun hasLocationPermission(): Boolean =
@@ -192,6 +253,10 @@ class ActivityTrackingService : Service() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private fun stopLocationUpdates() {
+        fusedCallback?.let { callback ->
+            runCatching { LocationServices.getFusedLocationProviderClient(this).removeLocationUpdates(callback) }
+        }
+        fusedCallback = null
         locationListener?.let { runCatching { locationManager.removeUpdates(it) } }
         locationListener = null
     }
@@ -387,7 +452,7 @@ class ActivityTrackingService : Service() {
         const val EXTRA_ACTIVITY_ID = "activity_id"
         private const val CHANNEL_ID = "stride_activity"
         private const val NOTIFICATION_ID = 4317
-        private const val LOCATION_INTERVAL_MS = 5_000L
+        private const val LOCATION_INTERVAL_MS = 2_000L
         private const val UPLOAD_INTERVAL_MS = 15_000L
         private const val POLL_INTERVAL_MS = 5_000L
         private const val BATCH_SIZE = 5

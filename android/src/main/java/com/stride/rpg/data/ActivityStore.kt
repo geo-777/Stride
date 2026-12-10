@@ -6,10 +6,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.location.Location
 import java.time.Instant
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
+import android.os.SystemClock
+import com.stride.rpg.tracking.GpsQuality
 
 private fun ContentValues.putNullableDouble(key: String, value: Double?) {
     if (value == null) putNull(key) else put(key, value)
@@ -58,7 +56,7 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
             owner_user_id TEXT,
             mode TEXT NOT NULL,
             status TEXT NOT NULL,
-            local_distance_m INTEGER NOT NULL DEFAULT 0,
+            local_distance_m REAL NOT NULL DEFAULT 0,
             verified_distance_m INTEGER NOT NULL DEFAULT 0,
             last_latitude REAL,
             last_longitude REAL,
@@ -218,7 +216,7 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
         val owner = activeAccountId() ?: return
         val values = ContentValues().apply {
             put("status", status)
-            if (status == "paused") {
+            if (status in setOf("paused", "pausing", "resuming", "finishing")) {
                 putNull("last_latitude"); putNull("last_longitude"); putNull("last_timestamp"); putNull("last_accuracy_m")
             }
             put("updated_at", System.currentTimeMillis())
@@ -277,16 +275,19 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
     /** Persists each acceptable GPS fix and assigns its monotonically increasing server sequence. */
     @Synchronized
     fun recordLocation(activityId: String, location: Location, motion: MotionTelemetry = MotionTelemetry()): Boolean {
-        if (!location.hasAccuracy() || location.accuracy !in 0f..100f || !location.latitude.isFinite() || !location.longitude.isFinite()) return false
+        val ageMs = if (location.elapsedRealtimeNanos > 0) {
+            (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
+        } else System.currentTimeMillis() - location.time
+        if (!location.hasAccuracy() || !GpsQuality.usableFix(location.latitude, location.longitude, location.accuracy.toDouble(), ageMs)) return false
         val owner = activeAccountId() ?: return false
         val timestamp = Instant.ofEpochMilli(location.time).toString()
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val session = db.rawQuery("SELECT next_sequence, local_distance_m, started_at_ms, last_latitude, last_longitude, last_timestamp, last_accuracy_m, (SELECT COUNT(*) FROM samples WHERE samples.activity_id = sessions.activity_id) FROM sessions WHERE activity_id = ? AND owner_user_id = ?", arrayOf(activityId, owner)).use { cursor ->
+            val session = db.rawQuery("SELECT next_sequence, local_distance_m, started_at_ms, last_latitude, last_longitude, last_timestamp, last_accuracy_m, (SELECT COUNT(*) FROM samples WHERE samples.activity_id = sessions.activity_id) FROM sessions WHERE activity_id = ? AND owner_user_id = ? AND status = 'active'", arrayOf(activityId, owner)).use { cursor ->
                 if (!cursor.moveToFirst()) return false
                 SessionFix(
-                    sequence = cursor.getInt(0), distanceM = cursor.getInt(1), startedAtMs = cursor.getLong(2),
+                    sequence = cursor.getInt(0), distanceM = cursor.getDouble(1), startedAtMs = cursor.getLong(2),
                     latitude = if (cursor.isNull(3)) null else cursor.getDouble(3),
                     longitude = if (cursor.isNull(4)) null else cursor.getDouble(4),
                     timestamp = if (cursor.isNull(5)) null else cursor.getString(5),
@@ -305,16 +306,15 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
             val previousTimeMs = previous?.let { Instant.parse(it.timestamp).toEpochMilli() }
             if (previousTimeMs != null && location.time <= previousTimeMs) return false
             var localDistance = session.distanceM
-            var derivedSpeedMps: Double? = null
             if (previous != null && previous.accuracyM <= 50 && location.accuracy <= 50) {
-                val meters = haversine(previous.latitude, previous.longitude, location.latitude, location.longitude)
+                val meters = GpsQuality.distanceMeters(previous.latitude, previous.longitude, location.latitude, location.longitude)
                 val seconds = (location.time - requireNotNull(previousTimeMs)) / 1000.0
                 if (seconds > 0) {
-                    derivedSpeedMps = meters / seconds
-                    if (derivedSpeedMps <= 12.0) localDistance += meters.toInt()
+                    val measuredSpeed = motion.speedMps ?: location.speed.toDouble().takeIf { location.hasSpeed() && it.isFinite() && it >= 0 }
+                    localDistance += GpsQuality.creditedMeters(meters, seconds, location.accuracy.toDouble(), previous.accuracyM, measuredSpeed)
                 }
             }
-            val reportedSpeed = motion.speedMps ?: if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) location.speed.toDouble() else derivedSpeedMps
+            val reportedSpeed = motion.speedMps ?: if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) location.speed.toDouble() else null
             val speed = reportedSpeed?.takeIf { it.isFinite() && it in 0.0..MAX_TELEMETRY_VALUE }
             val steps = motion.stepsDelta?.takeIf { it in 0..MAX_STEPS_PER_FIX }
             val motionKind = motion.motion.takeIf { it in MOTION_KINDS } ?: "unknown"
@@ -477,7 +477,7 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
     private data class PreviousFix(val timestamp: String, val latitude: Double, val longitude: Double, val accuracyM: Double)
     private data class SessionFix(
         val sequence: Int,
-        val distanceM: Int,
+        val distanceM: Double,
         val startedAtMs: Long,
         val latitude: Double?,
         val longitude: Double?,
@@ -501,12 +501,5 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
         val MOTION_KINDS = setOf("walking", "running", "cycling", "vehicle", "unknown")
         const val ROUTE_RETENTION_MS = 90L * 24 * 60 * 60 * 1000
 
-        fun haversine(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-            val r = 6_371_000.0
-            val dLat = Math.toRadians(lat2 - lat1)
-            val dLon = Math.toRadians(lon2 - lon1)
-            val a = sin(dLat / 2) * sin(dLat / 2) + cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2) * sin(dLon / 2)
-            return 2 * r * atan2(sqrt(a), sqrt(1 - a))
-        }
     }
 }

@@ -15,7 +15,7 @@ From `backend/`, run `go test -race ./...`. Tests exercise handlers without laun
 
 ## Android handoff
 
-Open the root Gradle project on the Android development device. Android build tools and SDK dependencies must be supplied there. Android builds, device tests, and application launches have not been performed in this workspace. Never commit `local.properties`, credentials, or signing keys.
+Open the root Gradle project in Android Studio. See the [Android README](android/README.md) for builds and physical USB device tests. Never commit `local.properties`, credentials, or signing keys.
 
 ## Contribution scope
 

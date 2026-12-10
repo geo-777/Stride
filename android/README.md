@@ -13,7 +13,7 @@ STRIDE_MAP_ATTRIBUTION="© OpenStreetMap contributors" \
 gradle :android:assembleDebug
 ```
 
-`STRIDE_API_BASE_URL`, `STRIDE_MAP_STYLE_URL`, and `STRIDE_MAP_ATTRIBUTION` are also supported as Gradle properties (`strideApiBaseUrl`, `strideMapStyleUrl`, and `strideMapAttribution`). Map style URLs are packaged into the client; use only provider-approved public client keys with relevant restrictions, never server secrets. The fallback API URL is intentionally non-routable (`https://api.stride.example`); configure a real HTTPS endpoint before sign-in. The backend's default listener is plain HTTP, so expose it through a TLS-terminating reverse proxy for device use. The Android client rejects non-HTTPS API URLs.
+`STRIDE_API_BASE_URL`, `STRIDE_MAP_STYLE_URL`, and `STRIDE_MAP_ATTRIBUTION` are also supported as Gradle properties (`strideApiBaseUrl`, `strideMapStyleUrl`, and `strideMapAttribution`). Map style URLs are packaged into the client; use only provider-approved public client keys with relevant restrictions, never server secrets. The fallback API URL is intentionally non-routable (`https://api.stride.example`); configure a real HTTPS endpoint before sign-in. The backend's default listener is plain HTTP, so expose it through a TLS-terminating reverse proxy for device use. The release client requires HTTPS. See the USB testing instructions below for the debug loopback endpoint.
 
 Auth is wired to `POST /auth/register`, `POST /auth/login`, `GET /users/me`, `GET /characters/me`, `GET /characters/types`, and `POST /characters/select`, using the backend's `{error: string}` error body and bearer token. A rejected token (401) clears the stored session and returns to sign-in; Home and the starter screen also offer SIGN OUT OF THIS ACCOUNT, which stops tracking and keeps the local trail for the same account. Activity tracking starts a backend session, records GPS in a foreground service, persists ordered telemetry in app-private SQLite before upload, retries pending batches, reconciles an uncertain upload through the server sequence cursor, and finishes only after pending points are acknowledged. Implausible optional telemetry and fixes the API structurally rejects are skipped and future points are renumbered from the server cursor so a trail can still finish. Local GPS distance and server-verified distance are shown separately; only server awards change account XP. Pause and resume call the backend so distance across a pause is not credited.
 
@@ -31,7 +31,7 @@ Companion portraits are Twemoji assets, licensed CC BY 4.0; in-app credits link 
 - Verify registration, duplicate-name errors, login, app restart/session restoration, expired-token handling, sign out/account switch, and starter selection on a physical device.
 - Verify permission rationale and test fine, approximate, denied, revoked, and notification-denied permission paths.
 - Field-test foreground notification behavior, screen-off recording, pause/resume gap handling, cached/stale fixes, GPS accuracy filtering, missing location service, network loss during a batch, response loss after server commit, and retry after reconnect.
-- Complete sensor-based movement classification and test slow cycling, stop-and-go travel, stationary drift, and unsupported/missing sensors.
+- Field-test movement classification for slow cycling, stop-and-go travel, stationary drift, and unsupported/missing sensors.
 - Verify safe stationary collection behavior on an actual route, including distance, proximity, level gates, and concurrent claim failures.
 - Verify map style configuration, visible provider attribution, OSM tile cache behavior, pan/zoom request volume, route privacy, and safe spawn rendering on a device.
 - Validate friend requests and two-device battle invite/code sharing, acceptance, turn ownership, timeouts, reconnect, duplicate action retries, and surrender.
@@ -39,4 +39,16 @@ Companion portraits are Twemoji assets, licensed CC BY 4.0; in-app credits link 
 - Verify activity recognition denial and unavailable sensors; GPS recording must continue without inventing movement data.
 - Verify account switching does not reveal or upload another account's locally stored route.
 
-Android build and device validation were intentionally not run in this workspace.
+For USB testing, start a local API bound to `127.0.0.1:18080` with a disposable database. From the repository root:
+
+```sh
+adb -d reverse tcp:18080 tcp:18080
+./gradlew -PstrideApiBaseUrl=http://127.0.0.1:18080 :android:assembleDebug :android:assembleDebugAndroidTest :android:testDebugUnitTest :android:lintDebug
+adb -d install -r android/build/outputs/apk/debug/android-debug.apk
+adb -d install -r android/build/outputs/apk/androidTest/debug/android-debug-androidTest.apk
+adb -d shell am instrument -w com.stride.rpg.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Debug builds allow HTTP only to loopback for this workflow. Release clients require HTTPS. To exercise the API smoke test as well, start the local backend with `SPAWN_SEED_FILE=config/spawns.thrissur.json` and the default 200 m radius. Add `-e strideUsbApi true` after `am instrument -w` to opt in. This test creates disposable accounts and uploads explicitly synthetic samples through the API. It does not alter the phone's GPS provider.
+
+The Trail map follows fresh fixes and zooms in automatically. Panning suspends following until you tap **Follow location**. Past trails fit the route, and landscape places details beside the map. Tracking uses Fused Location Provider where available, with platform GPS as a fallback. Activity transitions supplement motion sensors where supported.

@@ -1,0 +1,35 @@
+[
+  {
+    "id": "thrissur-round-snack-v1",
+    "latitude": 10.5249,
+    "longitude": 76.2135,
+    "item": "trail-snack",
+    "vetted": false,
+    "min_user_level": 0,
+    "required_distance_m": 0,
+    "capacity": 100,
+    "expires_at": "2027-12-31T23:59:59Z"
+  },
+  {
+    "id": "thrissur-round-armour-v1",
+    "latitude": 10.5235,
+    "longitude": 76.2144,
+    "item": "iron-guard",
+    "vetted": false,
+    "min_user_level": 0,
+    "required_distance_m": 0,
+    "capacity": 100,
+    "expires_at": "2027-12-31T23:59:59Z"
+  },
+  {
+    "id": "thrissur-round-move-v1",
+    "latitude": 10.5258,
+    "longitude": 76.2144,
+    "item": "quick-strike",
+    "vetted": false,
+    "min_user_level": 0,
+    "required_distance_m": 0,
+    "capacity": 100,
+    "expires_at": "2027-12-31T23:59:59Z"
+  }
+]

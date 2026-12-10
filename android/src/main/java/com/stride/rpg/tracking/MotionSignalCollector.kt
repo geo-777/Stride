@@ -56,6 +56,7 @@ internal class MotionSignalCollector(
         running = false
         stepSensorRegistered = false
         resetWindow(SystemClock.elapsedRealtimeNanos())
+        gravityInitialized = false
     }
 
     @Synchronized
@@ -109,6 +110,7 @@ internal class MotionSignalCollector(
                 val x = event.values.getOrNull(0)?.toDouble() ?: return
                 val y = event.values.getOrNull(1)?.toDouble() ?: return
                 val z = event.values.getOrNull(2)?.toDouble() ?: return
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return
                 gyroscopeSquaredSum += x * x + y * y + z * z
                 gyroscopeSamples++
             }
@@ -121,7 +123,7 @@ internal class MotionSignalCollector(
     }
 
     private fun accumulateLinearAcceleration(values: FloatArray) {
-        if (values.size < 3) return
+        if (values.size < 3 || values.take(3).any { !it.isFinite() }) return
         if (!gravityInitialized) {
             values.copyInto(gravity, endIndex = 3)
             gravityInitialized = true
@@ -145,7 +147,6 @@ internal class MotionSignalCollector(
         lastAccelerometerAtNs = 0L
         lastGyroscopeAtNs = 0L
         lastStepAtNs = 0L
-        gravityInitialized = false
         accelerationSquaredSum = 0.0
         accelerationSamples = 0
         gyroscopeSquaredSum = 0.0

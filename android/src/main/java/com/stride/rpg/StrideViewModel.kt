@@ -19,6 +19,7 @@ import com.stride.rpg.model.FriendDirectory
 import com.stride.rpg.model.FriendProfile
 import com.stride.rpg.model.LeaderboardRow
 import com.stride.rpg.model.StarterType
+import com.stride.rpg.model.PublicProfile
 import com.stride.rpg.model.CharacterProfile
 import com.stride.rpg.model.UserProfile
 import com.stride.rpg.model.displayName
@@ -30,6 +31,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import com.stride.rpg.model.acceptBattleSnapshot
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -83,6 +89,7 @@ data class StrideUiState(
     val selectedHistoryActivityId: String? = null,
     val activityHistory: List<ActivitySummary> = emptyList(),
     val historyLoading: Boolean = false,
+    val historyHasMore: Boolean = false,
     val historyError: String? = null,
     val weeklyStats: WeeklyActivityStats? = null,
     val weeklyStatsLoading: Boolean = false,
@@ -91,6 +98,10 @@ data class StrideUiState(
     val inventoryLoading: Boolean = false,
     val inventoryError: String? = null,
     val inventoryBusyItem: String? = null,
+    val selectedPublicProfile: PublicProfile? = null,
+    val publicProfileLoading: Boolean = false,
+    val publicProfileError: String? = null,
+    val publicProfileUserId: String? = null,
     val friendSearchQuery: String = "",
     val friendSearchResults: List<FriendProfile> = emptyList(),
     val friends: FriendDirectory = FriendDirectory(emptyList(), emptyList()),
@@ -104,6 +115,7 @@ data class StrideUiState(
     val confirmSurrender: Boolean = false,
     val battleInbox: List<BattleState> = emptyList(),
     val battleInboxLoading: Boolean = false,
+    val battleInboxHasMore: Boolean = false,
     val battleInboxError: String? = null,
     val nearbySpawns: List<NearbySpawn> = emptyList(),
     val claimCandidate: NearbySpawn? = null,
@@ -116,7 +128,18 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     private val activityStore = ActivityStore(application)
     private val actionPreferences = application.getSharedPreferences("stride_pending_actions", Application.MODE_PRIVATE)
     private var friendSearchJob: Job? = null
+    private var activityMonitorJob: Job? = null
+    private var routeRequestJob: Job? = null
+    private var battleMonitorJob: Job? = null
+    private var battleRequestJob: Job? = null
+    private var profileRequestJob: Job? = null
+    private val historyMutex = Mutex()
+    private val battleInboxMutex = Mutex()
+    private var sessionEpoch = 0L
+    private var sessionResetInProgress = false
     private var lastNearbyRefreshAt = 0L
+    private var historyCursor: String? = null
+    private var battleCursor: String? = null
     val state: StateFlow<StrideUiState> = mutableState.asStateFlow()
 
     init { restoreSession() }
@@ -142,16 +165,33 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     fun clearError() = mutableState.update { it.copy(errorMessage = null) }
 
     /** Ends this device session. The trail stays local and returns with the same account. */
-    fun signOut() = viewModelScope.launch {
+    fun signOut() = viewModelScope.launch { resetSession(null) }
+
+    private suspend fun resetSession(message: String?) {
+        if (sessionResetInProgress) return
+        sessionResetInProgress = true
+        sessionEpoch++
+        val resettingJob = currentCoroutineContext()[Job]
+        viewModelScope.coroutineContext[Job]?.children?.forEach { child ->
+            if (child !== resettingJob) child.cancel()
+        }
         ActivityTrackingService.stop(getApplication())
-        runCatching { repository.clearToken() }
-        withContext(Dispatchers.IO) { activityStore.clearActiveAccount() }
-        actionPreferences.edit().remove(ACTIVE_BATTLE).apply()
-        mutableState.value = StrideUiState(isLoading = false)
+        try {
+            repository.clearToken()
+            withContext(Dispatchers.IO) { activityStore.clearActiveAccount() }
+            actionPreferences.edit().remove(ACTIVE_BATTLE).apply()
+            historyCursor = null
+            battleCursor = null
+            lastNearbyRefreshAt = 0L
+            mutableState.value = StrideUiState(isLoading = false, errorMessage = message)
+        } finally {
+            sessionResetInProgress = false
+        }
     }
 
     fun submitAuth() = viewModelScope.launch {
         val current = mutableState.value
+        if (current.isLoading || sessionResetInProgress) return@launch
         val username = current.usernameInput.trim()
         if (!username.matches(Regex("[A-Za-z0-9_]{3,24}"))) {
             mutableState.update { it.copy(errorMessage = "Use 3–24 letters, numbers, or underscores for your username.") }
@@ -167,6 +207,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             repository.saveToken(session.token)
             loadAccount(session.token)
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             mutableState.update { it.copy(isLoading = false, isAuthenticated = false, errorMessage = error.userMessage()) }
         }
     }
@@ -243,6 +284,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     }
     fun selectMode(mode: ActivityMode) = mutableState.update { it.copy(activityMode = mode) }
     fun startActivity() = viewModelScope.launch {
+        if (mutableState.value.activityStarting || mutableState.value.activityActive) return@launch
         if (!hasLocationPermission()) {
             mutableState.update { it.copy(activityError = "Allow location access before starting an activity.") }
             return@launch
@@ -259,21 +301,26 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             try {
                 withContext(Dispatchers.IO) { activityStore.create(record, userId) }
             } catch (storeError: Exception) {
+                if (storeError is CancellationException) throw storeError
                 // the server window is already open; release it so the next start is not blocked
                 runCatching { repository.finishActivity(token, record.id) }
                 throw storeError
             }
             mutableState.update {
-                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", excludedRewardReason = null, toastMessage = "Activity started · move at your own pace")
+                it.copy(activityStarting = false, activityId = record.id, activityActive = true, activityPaused = false, activityStatus = "active", excludedRewardReason = null, routePoints = emptyList(), selectedHistoryActivityId = null, routeLoading = false, lastLatitude = null, lastLongitude = null, localDistanceM = 0, verifiedDistanceM = 0, pendingSamples = 0, nearbySpawns = emptyList(), claimCandidate = null, toastMessage = "Activity started · move at your own pace")
             }
             try {
                 ActivityTrackingService.command(getApplication(), ActivityTrackingService.ACTION_START, record.id)
             } catch (error: Exception) {
+                if (error is CancellationException) throw error
                 withContext(Dispatchers.IO) { activityStore.setStatus(record.id, "paused") }
                 mutableState.update { it.copy(activityActive = true, activityPaused = true, activityStatus = "paused", activityError = error.userMessage()) }
             }
+            routeRequestJob?.cancel()
+            lastNearbyRefreshAt = 0L
             monitorActivity(record.id)
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (expireSession(error)) return@launch
             mutableState.update { it.copy(activityStarting = false, activityError = error.userMessage()) }
         }
@@ -327,9 +374,11 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         monitorActivity(session.id)
     }
 
-    private fun monitorActivity(id: String) = viewModelScope.launch {
-        while (true) {
-            if (!mutableState.value.isAuthenticated) return@launch
+    private fun monitorActivity(id: String) {
+        activityMonitorJob?.cancel()
+        activityMonitorJob = viewModelScope.launch {
+        while (isActive) {
+            if (!mutableState.value.isAuthenticated || mutableState.value.activityId != id) return@launch
             val session = withContext(Dispatchers.IO) { activityStore.get(id) } ?: return@launch
             val stateBeforeUpdate = mutableState.value
             val isLiveRouteSelected = stateBeforeUpdate.selectedHistoryActivityId == null || stateBeforeUpdate.selectedHistoryActivityId == id
@@ -339,6 +388,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 withContext(Dispatchers.IO) { activityStore.routePoints(id, lastRouteSequence, 1000) }
             } else emptyList()
             val localRoute = currentRoute + appendedRoute
+            if (!mutableState.value.isAuthenticated || mutableState.value.activityId != id) return@launch
             val wasFinished = stateBeforeUpdate.activityStatus == "finished"
             mutableState.update { current ->
                 val updatedUser = if (session.userXp != null && session.userLevel != null && current.user != null) {
@@ -346,7 +396,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 } else current.user
                 current.withActivity(session).copy(
                     user = updatedUser,
-                    routePoints = if (current.selectedHistoryActivityId == null || current.selectedHistoryActivityId == id) localRoute else current.routePoints,
+                    routePoints = if (!current.routeLoading && current.selectedHistoryActivityId == stateBeforeUpdate.selectedHistoryActivityId && isLiveRouteSelected) localRoute else current.routePoints,
                     toastMessage = if (session.status == "finished" && current.activityStatus != "finished") "Activity saved · +${session.xpAwarded} XP" else current.toastMessage,
                 )
             }
@@ -365,12 +415,13 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             }
             delay(1_500)
         }
+        }
     }
 
-    private suspend fun refreshActivityData(token: String) {
+    private suspend fun refreshActivityData(token: String) = historyMutex.withLock {
         mutableState.update { it.copy(historyLoading = true, weeklyStatsLoading = true, historyError = null, weeklyStatsError = null) }
         apiCall { repository.activities(token, 20) }
-            .onSuccess { page -> mutableState.update { it.copy(activityHistory = page.items, historyLoading = false) } }
+            .onSuccess { page -> historyCursor = page.nextCursor; mutableState.update { it.copy(activityHistory = page.items, historyLoading = false, historyHasMore = page.nextCursor != null) } }
             .onFailure { error -> mutableState.update { it.copy(historyLoading = false, historyError = error.userMessage()) } }
         apiCall { repository.weeklyActivityStats(token) }
             .onSuccess { stats -> mutableState.update { it.copy(weeklyStats = stats, weeklyStatsLoading = false) } }
@@ -381,19 +432,41 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         repository.restoreToken()?.let { refreshActivityData(it) }
     }
 
-    fun showActivityRoute(activityId: String) = viewModelScope.launch {
-        val token = repository.restoreToken() ?: return@launch
-        mutableState.update { it.copy(selectedHistoryActivityId = activityId, routeLoading = true, activityError = null) }
-        apiCall { repository.activityRoute(token, activityId) }
-            .onSuccess { points -> mutableState.update { it.copy(routePoints = points, routeLoading = false) } }
-            .onFailure { error -> mutableState.update { it.copy(routeLoading = false, activityError = error.userMessage()) } }
+    fun showActivityRoute(activityId: String) {
+        routeRequestJob?.cancel()
+        routeRequestJob = viewModelScope.launch {
+            val token = repository.restoreToken() ?: return@launch
+            mutableState.update { it.copy(selectedHistoryActivityId = activityId, routePoints = emptyList(), routeLoading = true, activityError = null) }
+            apiCall { repository.activityRoute(token, activityId) }
+                .onSuccess { points -> mutableState.update { if (it.selectedHistoryActivityId == activityId) it.copy(routePoints = points, routeLoading = false) else it } }
+                .onFailure { error -> mutableState.update { if (it.selectedHistoryActivityId == activityId) it.copy(routeLoading = false, activityError = error.userMessage()) else it } }
+        }
     }
 
-    fun showLiveRoute() = viewModelScope.launch {
-        val id = mutableState.value.activityId
-        mutableState.update { it.copy(selectedHistoryActivityId = null, routeLoading = id != null, activityError = null) }
-        val points = id?.let { activityId -> withContext(Dispatchers.IO) { activityStore.routePoints(activityId, -1, 20_000) } }.orEmpty()
-        mutableState.update { it.copy(routePoints = points, routeLoading = false) }
+    fun showLiveRoute() {
+        routeRequestJob?.cancel()
+        routeRequestJob = viewModelScope.launch {
+            val id = mutableState.value.activityId
+            mutableState.update { it.copy(selectedHistoryActivityId = null, routePoints = emptyList(), routeLoading = id != null, activityError = null) }
+            val points = id?.let { activityId -> withContext(Dispatchers.IO) { activityStore.routePoints(activityId, -1, 20_000) } }.orEmpty()
+            mutableState.update { if (it.selectedHistoryActivityId == null && it.activityId == id) it.copy(routePoints = points, routeLoading = false) else it }
+        }
+    }
+
+    fun showPublicProfile(id: String) {
+        profileRequestJob?.cancel()
+        profileRequestJob = viewModelScope.launch {
+            val token = repository.restoreToken() ?: return@launch
+            mutableState.update { it.copy(publicProfileUserId = id, selectedPublicProfile = null, publicProfileLoading = true, publicProfileError = null) }
+            apiCall { repository.publicProfile(token, id) }
+                .onSuccess { profile -> mutableState.update { if (it.publicProfileUserId == id) it.copy(selectedPublicProfile = profile, publicProfileLoading = false) else it } }
+                .onFailure { error -> mutableState.update { if (it.publicProfileUserId == id) it.copy(publicProfileError = error.userMessage(), publicProfileLoading = false) else it } }
+        }
+    }
+
+    fun dismissPublicProfile() {
+        profileRequestJob?.cancel()
+        mutableState.update { it.copy(publicProfileUserId = null, selectedPublicProfile = null, publicProfileLoading = false, publicProfileError = null) }
     }
 
     fun refreshBattleInbox() = viewModelScope.launch {
@@ -401,11 +474,41 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         refreshBattleInbox(token)
     }
 
-    private suspend fun refreshBattleInbox(token: String) {
+    private suspend fun refreshBattleInbox(token: String) = battleInboxMutex.withLock {
         mutableState.update { it.copy(battleInboxLoading = true, battleInboxError = null) }
         apiCall { repository.battleInbox(token, limit = 20) }
-            .onSuccess { page -> mutableState.update { it.copy(battleInbox = page.items, battleInboxLoading = false) } }
+            .onSuccess { page -> battleCursor = page.nextCursor; mutableState.update { it.copy(battleInbox = page.items, battleInboxLoading = false, battleInboxHasMore = page.nextCursor != null) } }
             .onFailure { error -> mutableState.update { it.copy(battleInboxLoading = false, battleInboxError = error.userMessage()) } }
+    }
+
+    fun loadMoreActivityHistory() = viewModelScope.launch {
+        historyMutex.withLock {
+            if (mutableState.value.historyLoading) return@withLock
+            val cursor = historyCursor ?: return@withLock
+            val token = repository.restoreToken() ?: return@withLock
+            mutableState.update { it.copy(historyLoading = true, historyError = null) }
+            apiCall { repository.activities(token, 20, cursor) }
+                .onSuccess { page ->
+                    historyCursor = page.nextCursor
+                    mutableState.update { it.copy(activityHistory = (it.activityHistory + page.items).distinctBy { activity -> activity.id }, historyLoading = false, historyHasMore = page.nextCursor != null) }
+                }
+                .onFailure { error -> mutableState.update { it.copy(historyLoading = false, historyError = error.userMessage()) } }
+        }
+    }
+
+    fun loadMoreBattles() = viewModelScope.launch {
+        battleInboxMutex.withLock {
+            if (mutableState.value.battleInboxLoading) return@withLock
+            val cursor = battleCursor ?: return@withLock
+            val token = repository.restoreToken() ?: return@withLock
+            mutableState.update { it.copy(battleInboxLoading = true, battleInboxError = null) }
+            apiCall { repository.battleInbox(token, limit = 20, cursor = cursor) }
+                .onSuccess { page ->
+                    battleCursor = page.nextCursor
+                    mutableState.update { it.copy(battleInbox = (it.battleInbox + page.items).distinctBy { battle -> battle.id }, battleInboxLoading = false, battleInboxHasMore = page.nextCursor != null) }
+                }
+                .onFailure { error -> mutableState.update { it.copy(battleInboxLoading = false, battleInboxError = error.userMessage()) } }
+        }
     }
 
     private fun StrideUiState.withActivity(session: com.stride.rpg.data.LocalActivity) = copy(
@@ -446,7 +549,10 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         item: String,
         action: suspend (String, String) -> Unit,
     ) = viewModelScope.launch {
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryError = "Please sign in again.") }
+        if (mutableState.value.inventoryBusyItem != null) return@launch
+        val epoch = sessionEpoch
+        mutableState.update { it.copy(inventoryBusyItem = item) }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryBusyItem = null, inventoryError = "Please sign in again.") }
         mutableState.update { it.copy(inventoryError = null, inventoryBusyItem = item) }
         try {
             val key = actionKey(operation)
@@ -456,6 +562,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             val character = apiCall { repository.currentCharacter(token) }.getOrNull()
             mutableState.update { current -> current.copy(character = character ?: current.character, toastMessage = if (operation.startsWith("feed:")) "$item shared · buddy XP updated" else "$item upgraded") }
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (expireSession(error)) return@launch
             if ((error as? ApiException)?.message?.contains("already applied", ignoreCase = true) == true) {
                 clearActionKey(operation)
@@ -463,12 +570,15 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 mutableState.update { it.copy(toastMessage = "That action was already saved. Pack refreshed.") }
             } else mutableState.update { it.copy(inventoryError = error.userMessage()) }
         } finally {
-            mutableState.update { it.copy(inventoryBusyItem = null) }
+            if (epoch == sessionEpoch) mutableState.update { it.copy(inventoryBusyItem = null) }
         }
     }
 
     private fun runInventoryChange(item: String, action: suspend (String) -> Unit) = viewModelScope.launch {
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryError = "Please sign in again.") }
+        if (mutableState.value.inventoryBusyItem != null) return@launch
+        val epoch = sessionEpoch
+        mutableState.update { it.copy(inventoryBusyItem = item) }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(inventoryBusyItem = null, inventoryError = "Please sign in again.") }
         mutableState.update { it.copy(inventoryBusyItem = item, inventoryError = null) }
         try {
             action(token)
@@ -476,10 +586,11 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             val character = repository.currentCharacter(token)
             mutableState.update { it.copy(character = character, inventoryError = null, toastMessage = "$item updated") }
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (expireSession(error)) return@launch
             mutableState.update { it.copy(inventoryError = error.userMessage()) }
         } finally {
-            mutableState.update { it.copy(inventoryBusyItem = null) }
+            if (epoch == sessionEpoch) mutableState.update { it.copy(inventoryBusyItem = null) }
         }
     }
 
@@ -500,6 +611,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
                 mutableState.update { it.copy(nearbySpawns = spawns, toastMessage = "${spawn.item} added to your pack") }
             }
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (expireSession(error)) return@launch
             mutableState.update { it.copy(activityError = error.userMessage()) }
         }
@@ -508,9 +620,10 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     private suspend fun refreshSocial(token: String) {
         apiCall {
             val friends = repository.friends(token)
-            val board = repository.leaderboard(token, mutableState.value.leaderboardType)
-            friends to board
-        }.onSuccess { (friends, board) -> mutableState.update { it.copy(friends = friends, leaderboard = board, socialError = null) } }
+            val type = mutableState.value.leaderboardType
+            val board = repository.leaderboard(token, type)
+            Triple(friends, board, type)
+        }.onSuccess { (friends, board, type) -> mutableState.update { it.copy(friends = friends, leaderboard = if (it.leaderboardType == type) board else it.leaderboard, socialError = null) } }
             .onFailure { error -> mutableState.update { it.copy(socialError = error.userMessage()) } }
     }
 
@@ -543,6 +656,7 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             refreshSocial(token)
             mutableState.update { it.copy(socialError = null, toastMessage = "Crew updated") }
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (expireSession(error)) return@launch
             mutableState.update { it.copy(socialError = error.userMessage()) }
         }
@@ -552,14 +666,16 @@ class StrideViewModel(private val repository: StrideRepository, application: App
         mutableState.update { it.copy(leaderboardType = type) }
         val token = repository.restoreToken() ?: return@launch
         apiCall { repository.leaderboard(token, type) }
-            .onSuccess { rows -> mutableState.update { it.copy(leaderboard = rows) } }
+            .onSuccess { rows -> mutableState.update { if (it.leaderboardType == type) it.copy(leaderboard = rows) else it } }
             .onFailure { error -> mutableState.update { it.copy(socialError = error.userMessage()) } }
     }
 
     fun setBattleIdInput(value: String) = mutableState.update { it.copy(battleIdInput = value.trim().take(100), battleError = null) }
 
     fun createBattle(opponentId: String) = viewModelScope.launch {
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        if (mutableState.value.battleBusy) return@launch
+        mutableState.update { it.copy(battleBusy = true) }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleBusy = false, battleError = "Please sign in again.") }
         mutableState.update { it.copy(battleBusy = true, battleError = null) }
         apiCall { repository.createBattle(token, opponentId) }
             .onSuccess { battle ->
@@ -571,24 +687,32 @@ class StrideViewModel(private val repository: StrideRepository, application: App
             .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
     }
 
-    fun loadBattle(battleId: String? = null) = viewModelScope.launch {
-        val id = battleId?.trim() ?: mutableState.value.battleIdInput.trim()
-        if (id.isBlank()) return@launch mutableState.update { it.copy(battleError = "Enter the battle code your friend shared.") }
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
-        mutableState.update { it.copy(battleBusy = true, battleError = null) }
-        apiCall { repository.getBattle(token, id) }
-            .onSuccess { battle ->
-                actionPreferences.edit().putString(ACTIVE_BATTLE, battle.id).apply()
-                mutableState.update { it.copy(battle = battle, battleIdInput = battle.id, battleBusy = false, battleError = null) }
-                refreshBattleInbox(token)
-                monitorBattle(battle.id)
-            }
-            .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
+    fun loadBattle(battleId: String? = null) {
+        if (mutableState.value.battleBusy && battleRequestJob?.isActive != true) return
+        battleRequestJob?.cancel()
+        battleMonitorJob?.cancel()
+        battleRequestJob = viewModelScope.launch {
+            val id = battleId?.trim() ?: mutableState.value.battleIdInput.trim()
+            if (id.isBlank()) return@launch mutableState.update { it.copy(battleError = "Enter the battle code your friend shared.") }
+            mutableState.update { it.copy(battleBusy = true) }
+            val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleBusy = false, battleError = "Please sign in again.") }
+            mutableState.update { it.copy(battleBusy = true, battleError = null) }
+            apiCall { repository.getBattle(token, id) }
+                .onSuccess { battle ->
+                    actionPreferences.edit().putString(ACTIVE_BATTLE, battle.id).apply()
+                    mutableState.update { it.copy(battle = battle, battleIdInput = battle.id, battleBusy = false, battleError = null) }
+                    refreshBattleInbox(token)
+                    monitorBattle(battle.id)
+                }
+                .onFailure { error -> mutableState.update { it.copy(battleBusy = false, battleError = error.userMessage()) } }
+        }
     }
 
     fun acceptBattle() = viewModelScope.launch {
+        if (mutableState.value.battleBusy) return@launch
         val id = mutableState.value.battle?.id ?: mutableState.value.battleIdInput
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        mutableState.update { it.copy(battleBusy = true) }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleBusy = false, battleError = "Please sign in again.") }
         mutableState.update { it.copy(battleBusy = true, battleError = null) }
         apiCall { repository.acceptBattle(token, id) }
             .onSuccess { battle ->
@@ -603,8 +727,10 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     fun cancelSurrender() = mutableState.update { it.copy(confirmSurrender = false) }
 
     fun surrenderBattle() = viewModelScope.launch {
+        if (mutableState.value.battleBusy) return@launch
         val battle = mutableState.value.battle ?: return@launch
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.", confirmSurrender = false) }
+        mutableState.update { it.copy(battleBusy = true) }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleBusy = false, battleError = "Please sign in again.", confirmSurrender = false) }
         mutableState.update { it.copy(battleBusy = true, battleError = null, confirmSurrender = false) }
         apiCall { repository.surrenderBattle(token, battle.id) }
             .onSuccess { result -> mutableState.update { it.copy(battle = result, battleBusy = false) }; refreshBattleInbox(token) }
@@ -612,20 +738,23 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     }
 
     fun submitBattleAction(action: String) = viewModelScope.launch {
+        if (mutableState.value.battleBusy) return@launch
         val current = mutableState.value.battle ?: return@launch
         val userId = mutableState.value.user?.id ?: return@launch
         val expected = if (current.turn % 2 == 0) current.playerOneId else current.playerTwoId
         if (expected != userId) return@launch mutableState.update { it.copy(battleError = "Waiting for your friend's turn.") }
-        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleError = "Please sign in again.") }
+        mutableState.update { it.copy(battleBusy = true) }
+        val token = repository.restoreToken() ?: return@launch mutableState.update { it.copy(battleBusy = false, battleError = "Please sign in again.") }
         val operationKey = "battle:${current.id}:${current.turn}"
-        val key = actionKey(operationKey)
         mutableState.update { it.copy(battleBusy = true, battleError = null) }
         try {
+            val key = actionKey(operationKey)
             val battle = repository.battleAction(token, current.id, action, key)
             clearActionKey(operationKey)
             mutableState.update { it.copy(battle = battle, battleBusy = false) }
             refreshBattleInbox(token)
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (expireSession(error)) return@launch
             val latest = apiCall { repository.getBattle(token, current.id) }.getOrNull()
             if (latest != null && latest.turn > current.turn) clearActionKey(operationKey)
@@ -636,16 +765,27 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     private suspend fun restoreBattle(token: String) {
         val id = actionPreferences.getString(ACTIVE_BATTLE, null) ?: return
         apiCall { repository.getBattle(token, id) }
-            .onSuccess { battle -> mutableState.update { it.copy(battle = battle, battleIdInput = id) }; monitorBattle(id) }
+            .onSuccess { battle ->
+                mutableState.update { if (it.battle == null && !it.battleBusy) it.copy(battle = battle, battleIdInput = id) else it }
+                monitorBattle(id)
+            }
     }
 
-    private fun monitorBattle(id: String) = viewModelScope.launch {
-        while (isActive) {
-            delay(4_000)
-            if (mutableState.value.battle?.id != id || mutableState.value.battle?.status !in setOf("active", "pending")) return@launch
-            val token = repository.restoreToken() ?: return@launch
-            apiCall { repository.getBattle(token, id) }
-                .onSuccess { battle -> mutableState.update { it.copy(battle = battle) } }
+    private fun monitorBattle(id: String) {
+        if (mutableState.value.battle?.id != id) return
+        battleMonitorJob?.cancel()
+        battleMonitorJob = viewModelScope.launch {
+            while (isActive) {
+                delay(4_000)
+                val current = mutableState.value
+                if (current.battle?.id != id || current.battle.status !in setOf("active", "pending")) return@launch
+                if (current.battleBusy) continue
+                val token = repository.restoreToken() ?: return@launch
+                apiCall { repository.getBattle(token, id) }
+                    .onSuccess { battle -> mutableState.update {
+                        if (!it.battleBusy && acceptBattleSnapshot(it.battle, battle)) it.copy(battle = battle) else it
+                    } }
+            }
         }
     }
 
@@ -666,27 +806,31 @@ class StrideViewModel(private val repository: StrideRepository, application: App
     fun openInventory() = mutableState.update { it.copy(destination = Destination.COMPANION, toastMessage = "Your pack is waiting below") }
     fun acknowledgeMessage() = mutableState.update { it.copy(toastMessage = null) }
 
-    /** Clears the stored session once the server rejects it; false for ordinary errors. */
+    /** Clears this device session and cancels work that could publish old account data. */
     private fun expireSession(error: Throwable): Boolean {
+        if (error is CancellationException) throw error
         if ((error as? ApiException)?.statusCode != 401) return false
-        viewModelScope.launch {
-            runCatching { repository.clearToken() }
-            withContext(Dispatchers.IO) { activityStore.clearActiveAccount() }
-            actionPreferences.edit().remove(ACTIVE_BATTLE).apply()
-            mutableState.value = StrideUiState(isLoading = false, errorMessage = "Your session expired. Sign in again.")
-        }
+        if (!sessionResetInProgress) viewModelScope.launch { resetSession("Your session expired. Sign in again.") }
         return true
     }
 
-    private suspend fun <T> apiCall(block: suspend () -> T): Result<T> =
-        try {
-            Result.success(block())
+    private suspend fun <T> apiCall(block: suspend () -> T): Result<T> {
+        val epoch = sessionEpoch
+        return try {
+            currentCoroutineContext().ensureActive()
+            val result = block()
+            currentCoroutineContext().ensureActive()
+            if (epoch != sessionEpoch) throw CancellationException("Session changed")
+            Result.success(result)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (epoch != sessionEpoch) throw CancellationException("Session changed")
             expireSession(error)
             Result.failure(error)
         }
+    }
 
     private fun Throwable.userMessage(): String = when (this) {
         is ApiException -> message ?: "The request could not be completed."

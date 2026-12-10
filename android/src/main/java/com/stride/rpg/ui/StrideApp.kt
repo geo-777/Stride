@@ -2,6 +2,7 @@ package com.stride.rpg.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -69,6 +70,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.draw.clip
@@ -379,13 +383,20 @@ private fun HomeScreen(state: StrideUiState, modifier: Modifier, onStart: () -> 
 @Composable
 private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val discoveredSpawnIds = remember(state.activityId) { mutableSetOf<String>() }
+    LaunchedEffect(state.activityId, state.activityStatus, state.nearbySpawns) {
+        val newlyFound = state.nearbySpawns.filter { !it.locked && it.id !in discoveredSpawnIds }
+        discoveredSpawnIds.addAll(state.nearbySpawns.map { it.id })
+        if (state.activityStatus == "active" && newlyFound.isNotEmpty()) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         val locationGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true || results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        val notificationGranted = Build.VERSION.SDK_INT < 33 || results[Manifest.permission.POST_NOTIFICATIONS] == true ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        if (locationGranted && notificationGranted) {
+        if (locationGranted) {
             viewModel.continueAfterPermission()
-        } else viewModel.setActivityError("Location and activity notification permissions are needed to record your route. You can change them in Settings.")
+        } else viewModel.setActivityError("Location permission is needed to record your route. You can change it in Settings.")
     }
 
     fun requestTrackingPermissions(resume: Boolean = false) {
@@ -403,7 +414,7 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
         AlertDialog(
             onDismissRequest = viewModel::cancelSpawnClaim,
             title = { Text("A little trail find") },
-            text = { Text("Only claim after stopping somewhere safe. The server checks your latest verified location and activity distance.") },
+            text = { Text("Only claim after stopping somewhere safe. The server checks your latest verified location within ${spawn.claimRadiusM} m and your activity distance.") },
             confirmButton = { TextButton(onClick = { viewModel.confirmSpawnClaim() }) { Text("I'M STOPPED", color = LeafDeep, fontWeight = FontWeight.Black) } },
             dismissButton = { TextButton(onClick = viewModel::cancelSpawnClaim) { Text("NOT YET", color = Muted) } },
             containerColor = Color.White,
@@ -517,7 +528,7 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
                     state.historyError?.let { Text(it, color = Color(0xFFB3261E), fontSize = 11.sp) }
                     if (state.historyLoading && state.activityHistory.isEmpty()) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(22.dp).padding(top = 6.dp))
                     if (!state.historyLoading && state.activityHistory.isEmpty() && state.historyError == null) Text("Finished trails will show up here after your first outing.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-                    state.activityHistory.take(8).forEach { outing ->
+                    state.activityHistory.forEach { outing ->
                         Row(Modifier.fillMaxWidth().clickable { viewModel.showActivityRoute(outing.id) }.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("${outing.mode.replaceFirstChar { it.uppercase() }} · ${formatDistance(outing.verifiedDistanceM)}", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -525,6 +536,9 @@ private fun ActivityScreen(state: StrideUiState, modifier: Modifier, viewModel: 
                             }
                             Text(if (state.selectedHistoryActivityId == outing.id) "SHOWING" else "ROUTE", color = LeafDeep, fontSize = 9.sp, fontWeight = FontWeight.Black)
                         }
+                    }
+                    if (state.historyHasMore) TextButton(onClick = { viewModel.loadMoreActivityHistory() }, enabled = !state.historyLoading) {
+                        Text(if (state.historyLoading) "LOADING…" else "MORE TRAILS", color = LeafDeep, fontWeight = FontWeight.Bold)
                     }
                     if (state.routeLoading) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(20.dp))
                 }
@@ -543,7 +557,7 @@ private fun NearbySpawnCard(spawn: NearbySpawn, state: StrideUiState, viewModel:
             }
             Column(Modifier.weight(1f).padding(horizontal = 11.dp)) {
                 Text(itemDisplayName(spawn.item), color = Ink, fontWeight = FontWeight.ExtraBold)
-                Text(if (spawn.locked) "Level ${spawn.minUserLevel} required" else "Needs ${spawn.requiredDistanceM} m verified · ${spawn.remaining} left", color = Muted, fontSize = 11.sp)
+                Text(if (spawn.locked) "Level ${spawn.minUserLevel} required" else "Within ${spawn.claimRadiusM} m · needs ${spawn.requiredDistanceM} m verified · ${spawn.remaining} left", color = Muted, fontSize = 11.sp)
             }
             Button(
                 onClick = { viewModel.requestSpawnClaim(spawn) },
@@ -560,31 +574,58 @@ private fun formatDistance(meters: Int): String = if (meters >= 1_000) "${"%.2f"
 @Composable
 private fun TrailMapCard(state: StrideUiState, viewModel: StrideViewModel) {
     val uriHandler = LocalUriHandler.current
+    val configuration = LocalConfiguration.current
+    val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val mapHeight = if (landscape) (configuration.screenHeightDp * 0.65f).coerceAtLeast(220f).dp
+        else (configuration.screenHeightDp * 0.5f).coerceAtLeast(300f).dp
+    val mapContent: @Composable (Modifier) -> Unit = { mapModifier ->
+        TrailMap(
+            route = state.routePoints,
+            spawns = if (state.selectedHistoryActivityId == null) state.nearbySpawns else emptyList(),
+            currentLatitude = if (state.selectedHistoryActivityId == null) state.lastLatitude else null,
+            currentLongitude = if (state.selectedHistoryActivityId == null) state.lastLongitude else null,
+            styleUrl = com.stride.rpg.BuildConfig.MAP_STYLE_URL,
+            routeKey = state.selectedHistoryActivityId?.let { "history:$it" } ?: "live:${state.activityId}",
+            live = state.selectedHistoryActivityId == null,
+            onSpawnSelected = { id ->
+                val spawn = state.nearbySpawns.firstOrNull { it.id == id }
+                when {
+                    spawn == null -> Unit
+                    spawn.locked -> viewModel.setActivityError("Reach level ${spawn.minUserLevel} to claim ${itemDisplayName(spawn.item)}.")
+                    state.activityStatus != "active" -> viewModel.setActivityError("Start a trail to claim ${itemDisplayName(spawn.item)}.")
+                    state.verifiedDistanceM < spawn.requiredDistanceM -> viewModel.setActivityError("Get closer: ${spawn.requiredDistanceM} m verified is needed for ${itemDisplayName(spawn.item)}.")
+                    else -> viewModel.requestSpawnClaim(spawn)
+                }
+            },
+            modifier = mapModifier.height(mapHeight),
+        )
+    }
+    val mapDetails: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(com.stride.rpg.BuildConfig.MAP_ATTRIBUTION, color = Muted, fontSize = 10.sp, modifier = Modifier.weight(1f).clickable { uriHandler.openUri("https://www.openstreetmap.org/copyright") })
+            Text("Report a map issue", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { uriHandler.openUri("https://www.openstreetmap.org/fixthemap") })
+        }
+        Text(if (state.routePoints.isEmpty()) "Your GPS route appears here while you record." else "GPS route · private to your account.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+    }
     Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Column(Modifier.fillMaxWidth().padding(8.dp)) {
-            TrailMap(
-                route = state.routePoints,
-                spawns = state.nearbySpawns,
-                currentLatitude = if (state.selectedHistoryActivityId == null) state.lastLatitude else null,
-                currentLongitude = if (state.selectedHistoryActivityId == null) state.lastLongitude else null,
-                styleUrl = com.stride.rpg.BuildConfig.MAP_STYLE_URL,
-                onSpawnSelected = { id ->
-                    val spawn = state.nearbySpawns.firstOrNull { it.id == id }
-                    when {
-                        spawn == null -> Unit
-                        spawn.locked -> viewModel.setActivityError("Reach level ${spawn.minUserLevel} to claim ${itemDisplayName(spawn.item)}.")
-                        state.activityStatus != "active" -> viewModel.setActivityError("Start a trail to claim ${itemDisplayName(spawn.item)}.")
-                        state.verifiedDistanceM < spawn.requiredDistanceM -> viewModel.setActivityError("Get closer: ${spawn.requiredDistanceM} m verified is needed for ${itemDisplayName(spawn.item)}.")
-                        else -> viewModel.requestSpawnClaim(spawn)
+        if (landscape) {
+            Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                mapContent(Modifier.weight(1f))
+                Column(Modifier.weight(1f).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (state.selectedHistoryActivityId == null) "YOUR TRAIL" else "PAST TRAIL", color = LeafDeep, fontWeight = FontWeight.Black)
+                    if (state.selectedHistoryActivityId == null) {
+                        Text("${formatDistance(state.localDistanceM)} recorded", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Text("${formatDistance(state.verifiedDistanceM)} verified", color = Muted)
                     }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(com.stride.rpg.BuildConfig.MAP_ATTRIBUTION, color = Muted, fontSize = 10.sp, modifier = Modifier.weight(1f).clickable { uriHandler.openUri("https://www.openstreetmap.org/copyright") })
-                Text("Report a map issue", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { uriHandler.openUri("https://www.openstreetmap.org/fixthemap") })
+                    Text(if (state.selectedHistoryActivityId == null) "Pan to explore. Tap Follow location to return to your latest recorded GPS fix." else "Pan to explore. Tap Fit route to see the complete trail.", color = Muted, fontSize = 12.sp)
+                    mapDetails()
+                }
             }
-            Text(if (state.routePoints.isEmpty()) "Your GPS route appears here while you record." else "GPS route · private to your account.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+        } else {
+            Column(Modifier.fillMaxWidth().padding(8.dp)) {
+                mapContent(Modifier.fillMaxWidth())
+                mapDetails()
+            }
         }
     }
 }
@@ -653,6 +694,33 @@ private fun CompanionScreen(state: StrideUiState, modifier: Modifier, viewModel:
 @Composable
 private fun InventoryCard(entry: InventoryEntry, state: StrideUiState, viewModel: StrideViewModel) {
     val equipped = state.character?.equipment?.containsValue(entry.item) == true || state.character?.moves?.containsValue(entry.item) == true
+    var choosingSlot by remember(entry.item) { mutableStateOf(false) }
+    if (choosingSlot) {
+        AlertDialog(
+            onDismissRequest = { choosingSlot = false },
+            title = { Text("Equip ${itemDisplayName(entry.item)}") },
+            text = {
+                Column {
+                    Text("Choose a slot. An existing item in that slot will be replaced.")
+                    val slots = if (entry.type == "armour") listOf("head", "body", "legs") else (1..4).map { it.toString() }
+                    slots.forEach { slot ->
+                        val occupying = if (entry.type == "armour") state.character?.equipment?.get(slot) else state.character?.moves?.get(slot.toInt())
+                        val slotName = if (entry.type == "armour") slot.replaceFirstChar { it.uppercase() } else "Move $slot"
+                        TextButton(
+                            onClick = {
+                                choosingSlot = false
+                                if (entry.type == "armour") viewModel.equip(entry.item, slot) else viewModel.equipMove(entry.item, slot.toInt())
+                            },
+                            enabled = state.inventoryBusyItem == null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("$slotName · ${occupying?.let(::itemDisplayName) ?: "Empty"}") }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { choosingSlot = false }) { Text("CANCEL") } },
+        )
+    }
     Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Column(Modifier.fillMaxWidth().padding(15.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -674,8 +742,7 @@ private fun InventoryCard(entry: InventoryEntry, state: StrideUiState, viewModel
                         Button(onClick = { viewModel.upgrade(entry.item) }, enabled = entry.quantity >= cost && state.inventoryBusyItem == null, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) {
                             Text(if (entry.level == 0) "UNLOCK · $cost CARD" else "UPGRADE · $cost CARDS", fontSize = 9.sp, fontWeight = FontWeight.Black)
                         }
-                        if (entry.level > 0 && entry.type == "armour") OutlinedButton(onClick = { viewModel.equip(entry.item, "body") }, enabled = !equipped && state.inventoryBusyItem == null, modifier = Modifier.weight(1f)) { Text("EQUIP BODY", fontSize = 9.sp, fontWeight = FontWeight.Black) }
-                        if (entry.level > 0 && entry.type == "move") OutlinedButton(onClick = { viewModel.equipMove(entry.item, 1) }, enabled = !equipped && state.inventoryBusyItem == null, modifier = Modifier.weight(1f)) { Text("EQUIP MOVE 1", fontSize = 9.sp, fontWeight = FontWeight.Black) }
+                        if (entry.level > 0) OutlinedButton(onClick = { choosingSlot = true }, enabled = !equipped && state.inventoryBusyItem == null, modifier = Modifier.weight(1f)) { Text("CHOOSE SLOT", fontSize = 9.sp, fontWeight = FontWeight.Black) }
                     }
                 }
             }
@@ -723,7 +790,7 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
                     state.battleInboxError?.let { Text(it, color = Color(0xFFB3261E), fontSize = 11.sp) }
                     if (state.battleInboxLoading && state.battleInbox.isEmpty()) CircularProgressIndicator(color = LeafDeep, modifier = Modifier.size(20.dp))
                     if (!state.battleInboxLoading && state.battleInbox.isEmpty() && state.battleInboxError == null) Text("Your friend challenges will land here.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-                    state.battleInbox.take(5).forEach { inboxBattle ->
+                    state.battleInbox.forEach { inboxBattle ->
                         Row(Modifier.fillMaxWidth().clickable { viewModel.loadBattle(inboxBattle.id) }.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(when (inboxBattle.status) { "pending" -> "Waiting for a pal"; "active" -> "Duel in progress"; else -> "Duel complete" }, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
@@ -731,6 +798,9 @@ private fun BattleScreen(state: StrideUiState, modifier: Modifier, viewModel: St
                             }
                             Text("OPEN", color = LeafDeep, fontSize = 9.sp, fontWeight = FontWeight.Black)
                         }
+                    }
+                    if (state.battleInboxHasMore) TextButton(onClick = { viewModel.loadMoreBattles() }, enabled = !state.battleInboxLoading) {
+                        Text(if (state.battleInboxLoading) "LOADING…" else "MORE BATTLES", color = LeafDeep, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -822,6 +892,27 @@ private fun Int?.orZero(): Int = this ?: 0
 
 @Composable
 private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: StrideViewModel) {
+    if (state.publicProfileUserId != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPublicProfile,
+            title = { Text(state.selectedPublicProfile?.username ?: "Trailblazer profile") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (state.publicProfileLoading) CircularProgressIndicator(color = LeafDeep)
+                    state.publicProfileError?.let { error ->
+                        Text(error, color = Color(0xFFB3261E))
+                        TextButton(onClick = { state.publicProfileUserId?.let(viewModel::showPublicProfile) }) { Text("RETRY") }
+                    }
+                    state.selectedPublicProfile?.let { profile ->
+                        Text("Level ${profile.level} · ${profile.xp} XP", color = Ink, fontWeight = FontWeight.Bold)
+                        Text(if (profile.characterType == "unselected") "Choosing a companion" else "${profile.characterType.replaceFirstChar { it.uppercase() }} companion · level ${profile.characterLevel}", color = Muted)
+                        Text("Routes and live location are private.", color = Muted, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = viewModel::dismissPublicProfile) { Text("CLOSE") } },
+        )
+    }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 18.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Text("THE TRAIL CREW", color = LeafDeep, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
@@ -836,7 +927,7 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(person.username.take(1).uppercase(), color = Sky, fontWeight = FontWeight.Black, fontSize = 18.sp, modifier = Modifier.clip(CircleShape).background(Sky.copy(alpha = .15f)).padding(11.dp))
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
+                    Column(Modifier.weight(1f).clickable { viewModel.showPublicProfile(person.id) }.padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
                     OutlinedButton(onClick = { viewModel.requestFriend(person.id) }, enabled = !connected && !sent) { Text(if (connected) "FRIENDS" else if (sent) "SENT" else "ADD", fontSize = 10.sp, fontWeight = FontWeight.Black) }
                 }
             }
@@ -845,7 +936,7 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
         items(state.friends.pendingReceived, key = { "pending:${it.id}" }) { person ->
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Wants to join your crew", color = Muted, fontSize = 11.sp) }
+                    Column(Modifier.weight(1f).clickable { viewModel.showPublicProfile(person.id) }) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Wants to join your crew", color = Muted, fontSize = 11.sp) }
                     TextButton(onClick = { viewModel.rejectFriend(person.id) }) { Text("SKIP", color = Muted, fontWeight = FontWeight.Bold) }
                     Button(onClick = { viewModel.acceptFriend(person.id) }, colors = ButtonDefaults.buttonColors(containerColor = LeafDeep)) { Text("ACCEPT", fontSize = 10.sp, fontWeight = FontWeight.Black) }
                 }
@@ -865,7 +956,7 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
             Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(42.dp).clip(CircleShape).background(Color(0xFFE2F7D5)), contentAlignment = Alignment.Center) { Text(person.username.take(1).uppercase(), color = LeafDeep, fontWeight = FontWeight.Black) }
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
+                    Column(Modifier.weight(1f).clickable { viewModel.showPublicProfile(person.id) }.padding(horizontal = 12.dp)) { Text(person.username, color = Ink, fontWeight = FontWeight.ExtraBold); Text("Level ${person.level}", color = Muted, fontSize = 11.sp) }
                     Button(onClick = { viewModel.createBattle(person.id) }, enabled = !state.battleBusy, colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Ink)) { Text("CHALLENGE", fontSize = 9.sp, fontWeight = FontWeight.Black) }
                 }
             }
@@ -880,7 +971,7 @@ private fun SocialScreen(state: StrideUiState, modifier: Modifier, viewModel: St
         items(state.leaderboard, key = { "rank:${it.id}" }) { row ->
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(Color.White).padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("#${row.rank}", color = LeafDeep, fontWeight = FontWeight.Black, modifier = Modifier.width(42.dp))
-                Text(row.username, color = Ink, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(row.username, color = Ink, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).clickable { viewModel.showPublicProfile(row.id) })
                 Text("${row.score} ${if (state.leaderboardType == "fitness") "XP" else "rating"}", color = Muted, fontSize = 11.sp)
             }
         }

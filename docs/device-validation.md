@@ -1,6 +1,8 @@
 # Device acceptance checklist
 
-Run this on the Android development device after configuring the HTTPS API and map provider. No Android build, launch, or device test has been performed in the agent workspace. Record device model, Android version, permission state, network conditions, and observed results for each run.
+Run this on the Android development device after configuring the HTTPS API and map provider. Record device model, Android version, permission state, network conditions, and observed results for each run.
+
+The Motorola Edge 50 Fusion (Android 16) passed the USB debug smoke test for registration, starter selection, Trail opening, real GPS sample capture and sync, and finished activity history. Nine on-device instrumentation tests passed. The API flow used synthetic samples to check a claim from about 150 m away, feeding, and a battle between two disposable accounts. The outdoor distance, screen-off, and two-device UI checks below still need field validation.
 
 ## Two-account core loop
 
@@ -21,7 +23,7 @@ Run this on the Android development device after configuring the HTTPS API and m
 ## Tracking and privacy
 
 - Test screen off, temporary network loss, response loss after an upload, process recreation, and finishing while offline.
-- Open Trail from Home on a fresh launch and confirm the map renders without backgrounding the app.
+- Open Trail from Home on a fresh launch and confirm the map renders. Check that the first fresh GPS fix zooms in, panning suspends following, Follow location recenters, landscape uses half-width, and history fits the selected route.
 - Record through a tunnel or indoors so a fix accumulates implausible steps/speed, then confirm uploads keep advancing and the activity can finish (bad telemetry is dropped, not rejected).
 - Test precise, approximate, denied, and revoked location permission; notification and activity-recognition permission denial; unavailable sensors.
 - Compare walking, running, slow cycling, stationary GPS drift, and vehicle travel. Log false positives and reward-exclusion reasons. Sensor classification is probabilistic and requires tuning.
@@ -33,7 +35,7 @@ Run this on the Android development device after configuring the HTTPS API and m
 - Verify small screens, large font sizes, TalkBack, contrast, tap targets, keyboard navigation, and dark system settings.
 - Confirm map provider and artwork attribution are accessible in the app.
 - Check loading, empty, offline, expired-session, and server-error states. Do not mistake empty data for a successful action.
-- Collect only while stationary. Verify any movement warning and collection guard with actual device fixes.
+- Stop on a footpath and collect within the configured claim radius (default 200 m). Verify the movement warning and collection guard with actual device fixes.
 
 ## Release gate
 
