@@ -23,6 +23,7 @@ import com.stride.rpg.BuildConfig
 import com.stride.rpg.MainActivity
 import com.stride.rpg.R
 import com.stride.rpg.data.ActivityStore
+import com.stride.rpg.data.ApiException
 import com.stride.rpg.data.HttpStrideRepository
 import com.stride.rpg.data.SecureTokenStore
 import org.json.JSONObject
@@ -60,7 +61,19 @@ class ActivityTrackingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, notification("Restoring your activity…"))
+        try {
+            startForeground(NOTIFICATION_ID, notification("Restoring your activity…"))
+        } catch (_: SecurityException) {
+            // API 34 rejects a location foreground service without location permission.
+            // Keep the local trail and let the UI ask for permission again.
+            val blockedId = intent?.getStringExtra(EXTRA_ACTIVITY_ID) ?: store.latestUnfinished()?.id
+            if (blockedId != null) {
+                store.setError(blockedId, "Location permission was removed. Grant it again to resume this activity.")
+                store.setStatus(blockedId, "paused")
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val requestedId = intent?.getStringExtra(EXTRA_ACTIVITY_ID)
         activityId = requestedId ?: store.latestUnfinished()?.id
         val id = activityId
@@ -274,13 +287,27 @@ class ActivityTrackingService : Service() {
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             // A response can be lost after the server commits a batch. Ask its sequence cursor before retrying.
+            var serverCursor: Int? = null
             try {
                 val serverActivity = repository.activities(token).items.firstOrNull { it.id == id }
-                if (serverActivity != null && serverActivity.nextSequence > batch.first().sequence) {
-                    withContext(Dispatchers.IO) { store.reconcile(id, serverActivity.nextSequence, serverActivity.verifiedDistanceM) }
+                if (serverActivity != null) {
+                    serverCursor = serverActivity.nextSequence
+                    if (serverActivity.nextSequence > batch.first().sequence) {
+                        withContext(Dispatchers.IO) { store.reconcile(id, serverActivity.nextSequence, serverActivity.verifiedDistanceM) }
+                    }
                 }
             } catch (reconcileError: Exception) {
                 if (reconcileError is CancellationException) throw reconcileError
+            }
+            // A 4xx other than auth/rate-limit means the batch will never be accepted.
+            // Skip it and renumber future fixes so the outbox can drain and the trail can finish.
+            if (error is ApiException && error.statusCode in 400..499 && error.statusCode != 401 && error.statusCode != 408 && error.statusCode != 429) {
+                withContext(Dispatchers.IO) {
+                    store.restartSamples(id, batch.first().sequence, batch.last().sequence, serverCursor ?: batch.first().sequence)
+                    store.setError(id, "Some route points were rejected by the server and skipped. The rest of your trail is safe.")
+                }
+                updateNotification("Skipped rejected route points · the rest of your trail is safe")
+                return
             }
             withContext(Dispatchers.IO) { store.setError(id, error.message ?: "Network unavailable. Saved points will retry.") }
             updateNotification("Offline · saved trail points will retry")
@@ -370,6 +397,10 @@ class ActivityTrackingService : Service() {
             val intent = Intent(context, ActivityTrackingService::class.java).setAction(action)
             activityId?.let { intent.putExtra(EXTRA_ACTIVITY_ID, it) }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, ActivityTrackingService::class.java))
         }
     }
 }

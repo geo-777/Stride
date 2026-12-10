@@ -6,8 +6,8 @@ Stride is a native Android fitness RPG. Read `context.md` for product rules and 
 
 The user requested a main orchestrator with subagents and subsequently asked to **pause after current tasks finish**. Finish only in-flight changes and checks, then stop. Resume new implementation only when requested. An instruction to update documentation does not cancel the pause.
 
-- Do not launch the application or build/test Android here; frontend validation happens on another device.
-- Add and run meaningful backend tests only.
+- Build, launch, and validate Android when the required SDK and device/emulator are available.
+- Add and run meaningful backend tests; run Android validation when requested and supported by the environment.
 - Ask before installing tools or frontend dependencies. Necessary backend dependencies are authorized; sandbox escalation may still require approval.
 - Preserve user changes and coordinate file ownership between agents.
 
@@ -22,7 +22,7 @@ The user requested a main orchestrator with subagents and subsequently asked to 
 
 The server owns distance validation, rewards, inventory, claims, and combat. PostgreSQL currently persists a versioned JSONB aggregate under a row lock; this serializes requests. The normalized PostGIS schema is not the active runtime store. Do not describe the prototype as production-ready.
 
-Latest backend work adds battle inbox, private route history, motion exclusion reasons, stationary claim checks, and mixed milestone rewards. Android now captures bounded motion evidence and account-scoped local routes. Play Services activity transitions, session refresh/revocation, normalized persistence, and device acceptance remain open. Consult component READMEs before resuming.
+Latest backend work adds a durable battle action log, lenient optional telemetry (bad sensor readings are dropped, structural problems still 422), explicit `pending_sent` friend requests, derived character level, and completion tests for progression, combat, spawn gates, and friends. Android adds session-expiry sign-out, account sign-out that stops tracking while keeping the local trail, outbox recovery for rejected batches, MapLibre lifecycle replay, gated spawn taps, and a battle deadline countdown. Play Services activity transitions, JWT refresh/revocation, normalized persistence, pagination past the first page, and device acceptance remain open. Consult component READMEs before resuming.
 
 ## Development & Verification
 
@@ -32,7 +32,7 @@ From the repository root:
 - `make vet-backend`: Go static analysis.
 - `STRIDE_TEST_DATABASE_URL`: enables optional PostgreSQL tests using isolated schemas; use a dedicated test database.
 
-Earlier backend suites and disposable PostgreSQL restart/rollback tests passed. Recheck changed backend code; those results do not validate subsequent edits or Android behavior. Never infer device acceptance from source inspection.
+Earlier backend suites plus disposable PostgreSQL restart/rollback tests passed. The latest `make vet-backend` and `make test-backend` runs pass; PostgreSQL integration tests remain opt-in through `STRIDE_TEST_DATABASE_URL`. Recheck changed backend code; those results do not validate subsequent edits or Android behavior. Never infer device acceptance from source inspection.
 
 ## Style, Configuration & Assets
 

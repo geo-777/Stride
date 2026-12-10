@@ -45,7 +45,7 @@ internal fun TrailMap(
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val controller = remember { TrailMapController(context, styleUrl, onSpawnSelected) }
+    val controller = remember { TrailMapController(context, lifecycle, styleUrl, onSpawnSelected) }
     controller.update(route, spawns, currentLatitude, currentLongitude, onSpawnSelected)
 
     Box(modifier.clip(RoundedCornerShape(22.dp)).height(230.dp)) {
@@ -77,6 +77,7 @@ internal fun TrailMap(
 
 private class TrailMapController(
     context: Context,
+    private val lifecycle: Lifecycle,
     private val styleUrl: String,
     onSpawnSelected: (String) -> Unit,
 ) {
@@ -99,6 +100,10 @@ private class TrailMapController(
             destroyed.set(false)
             mapView = view
             view.onCreate(null)
+            // MapLibre only renders between onStart and onStop. Navigating to the
+            // Trail happens after ON_RESUME, so replay the current state here.
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) view.onStart()
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.onResume()
             view.getMapAsync { readyMap ->
                 map = readyMap
                 readyMap.setStyle(styleUrl) {

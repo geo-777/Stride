@@ -106,6 +106,12 @@ type CombatSnapshot struct {
 	Defense int      `json:"defense"`
 	Loadout []string `json:"loadout"`
 }
+type BattleActionLog struct {
+	Turn     int    `json:"turn"`
+	PlayerID string `json:"player_id"`
+	Action   string `json:"action"`
+	Damage   int    `json:"damage"`
+}
 type Battle struct {
 	ID           string                    `json:"id"`
 	CreatedAt    time.Time                 `json:"created_at"`
@@ -119,6 +125,7 @@ type Battle struct {
 	TurnDeadline time.Time                 `json:"turn_deadline"`
 	EndReason    string                    `json:"end_reason,omitempty"`
 	Winner       string                    `json:"winner_id,omitempty"`
+	Actions      []BattleActionLog         `json:"actions,omitempty"`
 	Defending    string                    `json:"-"`
 }
 
@@ -428,7 +435,7 @@ func (s *Server) character(c *gin.Context) {
 	for slot, item := range s.moves[user] {
 		moves[slot] = item
 	}
-	c.JSON(200, gin.H{"type": kind, "level": 0, "xp": s.characterXP[user], "equipment": equipment, "moves": moves})
+	c.JSON(200, gin.H{"type": kind, "level": levelForXP(s.characterXP[user]), "xp": s.characterXP[user], "equipment": equipment, "moves": moves})
 }
 func (s *Server) characterTypes(c *gin.Context) {
 	c.JSON(200, gin.H{"items": []gin.H{{"id": "wolf", "class": "assassin"}, {"id": "bear", "class": "guardian"}, {"id": "fox", "class": "mage"}}})
@@ -539,9 +546,23 @@ func (s *Server) samples(c *gin.Context) {
 	now := time.Now()
 	stationarySince := a.StationarySince
 	for _, p := range in.Samples {
-		if p.Sequence != seq || p.Latitude < -90 || p.Latitude > 90 || p.Longitude < -180 || p.Longitude > 180 || p.AccuracyM < 0 || p.AccuracyM > 100 || p.Timestamp.IsZero() || p.Timestamp.Before(a.StartedAt.Add(-5*time.Second)) || p.Timestamp.After(now.Add(5*time.Second)) || !validMotion(p.Motion) || !validOptionalSignal(p.SpeedMPS, 0, 80) || !validOptionalSignal(p.AccelRMS, 0, 100) || !validOptionalSignal(p.GyroRMS, 0, 100) || (p.StepsDelta != nil && (*p.StepsDelta < 0 || *p.StepsDelta > 200)) {
+		if p.Sequence != seq || p.Latitude < -90 || p.Latitude > 90 || p.Longitude < -180 || p.Longitude > 180 || p.AccuracyM < 0 || p.AccuracyM > 100 || p.Timestamp.IsZero() || p.Timestamp.Before(a.StartedAt.Add(-5*time.Second)) || p.Timestamp.After(now.Add(5*time.Second)) || !validMotion(p.Motion) {
 			writeError(c, 422, "invalid or out-of-order sample")
 			return
+		}
+		// Optional signals are telemetry, not structural data. Drop out-of-range values
+		// instead of rejecting the batch, otherwise one bad reading wedges the outbox.
+		if !validOptionalSignal(p.SpeedMPS, 0, 80) {
+			p.SpeedMPS = nil
+		}
+		if !validOptionalSignal(p.AccelRMS, 0, 100) {
+			p.AccelRMS = nil
+		}
+		if !validOptionalSignal(p.GyroRMS, 0, 100) {
+			p.GyroRMS = nil
+		}
+		if p.StepsDelta != nil && (*p.StepsDelta < 0 || *p.StepsDelta > 200) {
+			p.StepsDelta = nil
 		}
 		point := RoutePoint{Sequence: p.Sequence, Timestamp: p.Timestamp, Latitude: p.Latitude, Longitude: p.Longitude, AccuracyM: p.AccuracyM, Motion: p.Motion, SpeedMPS: p.SpeedMPS, StepsDelta: p.StepsDelta, AccelRMS: p.AccelRMS, GyroRMS: p.GyroRMS}
 		reason := sampleSignalReason(a.Mode, point)
@@ -589,6 +610,7 @@ func (s *Server) samples(c *gin.Context) {
 	earned := newMilestones - a.MilestonesAwarded
 	awardedItems := []string{}
 	if earned > 0 {
+		// shortcut: milestone rewards land directly in the inventory instead of placing a vetted nearby personal spawn; add safe pedestrian spawn placement once eligibility data exists.
 		user := uid(c)
 		for range earned {
 			index := s.milestoneRewardIndex[user]
@@ -1010,10 +1032,20 @@ func (s *Server) listFriends(c *gin.Context) {
 	pending := []gin.H{}
 	for id := range s.friendRequests[user] {
 		if friend := s.users[id]; friend != nil {
-			pending = append(pending, gin.H{"id": friend.ID, "username": friend.Username})
+			pending = append(pending, gin.H{"id": friend.ID, "username": friend.Username, "level": friend.Level})
 		}
 	}
-	c.JSON(200, gin.H{"friends": friends, "pending_received": pending})
+	sort.Slice(pending, func(i, j int) bool { return pending[i]["username"].(string) < pending[j]["username"].(string) })
+	sent := []gin.H{}
+	for receiverID := range s.friendRequests {
+		if s.friendRequests[receiverID][user] {
+			if friend := s.users[receiverID]; friend != nil {
+				sent = append(sent, gin.H{"id": friend.ID, "username": friend.Username, "level": friend.Level})
+			}
+		}
+	}
+	sort.Slice(sent, func(i, j int) bool { return sent[i]["username"].(string) < sent[j]["username"].(string) })
+	c.JSON(200, gin.H{"friends": friends, "pending_received": pending, "pending_sent": sent})
 }
 func (s *Server) leaderboard(c *gin.Context) {
 	kind := c.DefaultQuery("type", "fitness")
@@ -1536,6 +1568,7 @@ func (s *Server) battleAction(c *gin.Context) {
 	if b.Energy[user] < 5 {
 		b.Energy[user]++
 	}
+	b.Actions = append(b.Actions, BattleActionLog{Turn: b.Turn, PlayerID: user, Action: in.Action, Damage: damage})
 	b.Turn++
 	s.appliedKeys[user]["battle:"+key] = true
 	if b.Status == "active" {

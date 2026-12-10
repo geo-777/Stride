@@ -22,7 +22,7 @@ data class NearbySpawn(
     val locked: Boolean,
 )
 data class FriendProfile(val id: String, val username: String, val level: Int)
-data class FriendDirectory(val friends: List<FriendProfile>, val pendingReceived: List<FriendProfile>)
+data class FriendDirectory(val friends: List<FriendProfile>, val pendingReceived: List<FriendProfile>, val pendingSent: List<FriendProfile> = emptyList())
 data class LeaderboardRow(val id: String, val username: String, val level: Int, val rank: Int, val score: Int)
 data class BattleState(
     val id: String,
@@ -34,6 +34,7 @@ data class BattleState(
     val energy: Map<String, Int>,
     val winnerId: String?,
     val snapshots: Map<String, BattleSnapshot> = emptyMap(),
+    val turnDeadline: String? = null,
 )
 data class BattleSnapshot(val maxHp: Int, val attack: Int, val defense: Int, val loadout: List<String>)
 data class ActivitySummary(

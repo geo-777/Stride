@@ -237,6 +237,43 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
         )
     }
 
+    /** Drops the rejected batch and renumbers later queued fixes from the server cursor. */
+    @Synchronized
+    fun restartSamples(activityId: String, fromSequence: Int, rejectedThroughSequence: Int, nextSequence: Int) {
+        val owner = activeAccountId() ?: return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val laterSamples = db.rawQuery(
+                "SELECT samples.sequence, timestamp, latitude, longitude, accuracy_m, motion, steps_delta, speed_mps, accel_rms, gyro_rms FROM samples JOIN sessions USING(activity_id) WHERE samples.activity_id = ? AND owner_user_id = ? AND samples.sequence > ? ORDER BY samples.sequence",
+                arrayOf(activityId, owner, rejectedThroughSequence.toString()),
+            ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toActivitySample()) } }
+            val laterRoute = db.rawQuery(
+                "SELECT route_points.sequence, timestamp, latitude, longitude, accuracy_m, motion, steps_delta, speed_mps, accel_rms, gyro_rms FROM route_points JOIN sessions USING(activity_id) WHERE route_points.activity_id = ? AND owner_user_id = ? AND route_points.sequence > ? ORDER BY route_points.sequence",
+                arrayOf(activityId, owner, rejectedThroughSequence.toString()),
+            ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toActivitySample()) } }
+            db.delete("samples", "activity_id = ? AND sequence >= ? AND EXISTS (SELECT 1 FROM sessions WHERE sessions.activity_id = samples.activity_id AND owner_user_id = ?)", arrayOf(activityId, fromSequence.toString(), owner))
+            db.delete("route_points", "activity_id = ? AND sequence >= ? AND EXISTS (SELECT 1 FROM sessions WHERE sessions.activity_id = route_points.activity_id AND owner_user_id = ?)", arrayOf(activityId, fromSequence.toString(), owner))
+            laterSamples.forEach { sample ->
+                val sequence = nextSequence + sample.sequence - rejectedThroughSequence - 1
+                db.insertOrThrow("samples", null, sample.values(activityId, sequence))
+            }
+            laterRoute.forEach { sample ->
+                val sequence = nextSequence + sample.sequence - rejectedThroughSequence - 1
+                db.insertOrThrow("route_points", null, sample.values(activityId, sequence))
+            }
+            db.update(
+                "sessions",
+                ContentValues().apply { put("next_sequence", nextSequence + laterSamples.size); put("updated_at", System.currentTimeMillis()) },
+                "activity_id = ? AND owner_user_id = ?",
+                arrayOf(activityId, owner),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     /** Persists each acceptable GPS fix and assigns its monotonically increasing server sequence. */
     @Synchronized
     fun recordLocation(activityId: String, location: Location, motion: MotionTelemetry = MotionTelemetry()): Boolean {
@@ -258,6 +295,8 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
                 )
             }
             if (session.pendingCount >= MAX_PENDING_SAMPLES) return false
+            // the API rejects a whole batch for an impossible fix, so drop it before it is queued
+            if (location.accuracy.isNaN() || location.accuracy < 0f || location.accuracy > 100f) return false
             if (location.time < session.startedAtMs - 5_000L || location.time > System.currentTimeMillis() + 5_000L) return false
             val sequence = session.sequence
             val previous = if (session.timestamp != null && session.latitude != null && session.longitude != null && session.accuracyM != null) {
@@ -427,6 +466,13 @@ class ActivityStore(context: Context) : SQLiteOpenHelper(context, "stride_activi
         accelRms = if (isNull(8)) null else getDouble(8),
         gyroRms = if (isNull(9)) null else getDouble(9),
     )
+
+    private fun ActivitySample.values(activityId: String, sequence: Int) = ContentValues().apply {
+        put("activity_id", activityId); put("sequence", sequence); put("timestamp", timestamp)
+        put("latitude", latitude); put("longitude", longitude); put("accuracy_m", accuracyM)
+        put("motion", motion); putNullableInt("steps_delta", stepsDelta); putNullableDouble("speed_mps", speedMps)
+        putNullableDouble("accel_rms", accelRms); putNullableDouble("gyro_rms", gyroRms)
+    }
 
     private data class PreviousFix(val timestamp: String, val latitude: Double, val longitude: Double, val accuracyM: Double)
     private data class SessionFix(

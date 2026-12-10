@@ -9,10 +9,20 @@ Run this on the Android development device after configuring the HTTPS API and m
 3. Inspect history after restarting the client. Verify inventory, XP, and pending uploads survive interruptions without duplicate rewards.
 4. Feed the companion, upgrade an eligible card, and equip armour and moves. Check insufficient-card and duplicate-submit behavior.
 5. Send and accept a friend request. Challenge the other account, open the invitation, and complete a battle. Test wrong-turn taps, reconnect, timeout, and surrender.
+6. Search for an account you already invited: confirm the button reads SENT, the "Waiting for …" line is shown, and refreshing keeps it. Confirm the receiver sees the request with a level.
+7. Tap SIGN OUT OF THIS ACCOUNT on Home, sign back in as the other account, and confirm no first-account trail, inventory, or battle appears. Confirm the first account's unfinished trail returns after signing back in.
+
+## Session recovery
+
+- Let a session expire (or point the client at a server with a cleared state) and confirm a 401 returns to the sign-in screen with a readable message instead of leaving stale screens failing.
+- Revoke location permission while a trail records, then reopen the app: confirm it does not crash and the activity is paused with a permission message. Grant permission and resume.
+- Walk near a locked or too-distant find and tap its map marker: confirm it explains the requirement instead of opening the claim dialog.
 
 ## Tracking and privacy
 
 - Test screen off, temporary network loss, response loss after an upload, process recreation, and finishing while offline.
+- Open Trail from Home on a fresh launch and confirm the map renders without backgrounding the app.
+- Record through a tunnel or indoors so a fix accumulates implausible steps/speed, then confirm uploads keep advancing and the activity can finish (bad telemetry is dropped, not rejected).
 - Test precise, approximate, denied, and revoked location permission; notification and activity-recognition permission denial; unavailable sensors.
 - Compare walking, running, slow cycling, stationary GPS drift, and vehicle travel. Log false positives and reward-exclusion reasons. Sensor classification is probabilistic and requires tuning.
 - Confirm route coordinates are visible only to their owner. Public social summaries must not contain routes or live location.

@@ -208,6 +208,7 @@ class HttpStrideRepository(
         return FriendDirectory(
             friends = json.optJSONArray("friends").toFriendList(),
             pendingReceived = json.optJSONArray("pending_received").toFriendList(),
+            pendingSent = json.optJSONArray("pending_sent").toFriendList(),
         )
     }
 
@@ -407,6 +408,9 @@ class HttpStrideRepository(
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val responseText = stream?.use { input -> BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8)).readText() }.orEmpty()
             if (status !in 200..299) {
+                // keep the persisted session in step with the server so the next
+                // launch cannot silently reuse an expired credential
+                if (status == 401 && token != null) tokenStore.clear()
                 val response = runCatching { JSONObject(responseText) }.getOrElse { JSONObject() }
                 throw ApiException(response.optString("error").ifBlank { "Request failed ($status). Try again." }, status)
             }
@@ -466,6 +470,7 @@ class HttpStrideRepository(
             id = getString("id"), playerOneId = getString("player_one_id"), playerTwoId = getString("player_two_id"),
             status = getString("status"), turn = optInt("turn"), hp = hp, energy = energy,
             winnerId = optString("winner_id").takeUnless { it.isBlank() || it == "null" }, snapshots = snapshots,
+            turnDeadline = optString("turn_deadline").takeUnless { it.isBlank() || it == "null" },
         )
     }
     private fun JSONObject?.toIntMap(): Map<String, Int> = this?.let { value ->
